@@ -1,0 +1,43 @@
+# Patched llama.cpp source & build tree (cloned and patched via versions.env + patches/)
+/llama.cpp/
+/llama.cpp.tmp/
+
+# Local model & projector weights
+/models/
+/mmproj/
+*.gguf
+*.basalt
+*.bin
+*.safetensors
+
+# Local configuration, runtime state & logs (use ampere_config.example.json as template)
+ampere_config.json
+ampere_totals.json
+*.log
+
+# Temporary build & scratch directories
+/.tmp/
+build/
+build-*/
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+
+# Local ad-hoc benchmark harness scripts
+bench_ampere_turbo.py
+make_bench.py
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

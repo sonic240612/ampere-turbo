@@ -1,0 +1,49 @@
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "backend_port": 8081,
+  "llama_bin": "llama.cpp/build-z7/bin/llama-server.exe",
+  "default_model": "muse-glimmer-1.5-ampere-turbo-ud",
+  "models": [
+    {
+      "id": "muse-glimmer-1.5-ampere-turbo-ud",
+      "model_file": "models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "draft_file": "models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "mmproj_file": "mmproj/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "context": 262144,
+      "kv": "q8_0",
+      "batch": 2048,
+      "ubatch": 1024,
+      "reasoning_budget": 16384,
+      "image_max_tokens": 4096,
+      "prefill_bits": 4,
+      "prefill_min_n": 64,
+      "spec_tree_n": 32,
+      "spec_tree_grow": "0.01,0.25,0.5",
+      "u4_prefetch": 2048,
+      "temp": 1.0,
+      "top_p": 0.95,
+      "top_k": 64
+    },
+    {
+      "id": "muse-glimmer-1.5-ampere-turbo",
+      "model_file": "models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "draft_file": "models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "mmproj_file": "mmproj/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+      "context": 262144,
+      "kv": "q8_0",
+      "batch": 2048,
+      "ubatch": 1024,
+      "reasoning_budget": 16384,
+      "image_max_tokens": 4096,
+      "prefill_bits": 4,
+      "prefill_min_n": 64,
+      "spec_tree_n": 32,
+      "spec_tree_grow": "0.01,0.25,0.5",
+      "u4_prefetch": 2048,
+      "temp": 1.0,
+      "top_p": 0.95,
+      "top_k": 64
+    }
+  ]
+}

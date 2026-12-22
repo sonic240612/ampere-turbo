@@ -1,0 +1,520 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index cd9c13d..02804ba 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -263,6 +263,8 @@ extern "C" {
+         GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 133 bytes per 256 values, whole matrices of 16*n rows.
+                                 // u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63},
+                                 // then {f16 d, f16 dmin} [row/16][block][row%16], then u8 m [row/16][block][row%16]: w = d*q - dmin*m
++        GGML_TYPE_Q4_US   = 45, // runtime only: Q4_K blocks with one arbitrary 6-bit scale s and one min m (UD-Q4_K_XL / Q4_K_M), 134 bytes per 256 values.
++                                // Same layout as Q4_U plus u8 s [row/16][block][row%16] at offset size*133: w = (d*s)*q - dmin*m
+         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
+         GGML_TYPE_COUNT   = 144,
+     };
+diff --git a/ggml/src/ggml-cuda/dflash2.cu b/ggml/src/ggml-cuda/dflash2.cu
+index 52cb5b1..31fc842 100644
+--- a/ggml/src/ggml-cuda/dflash2.cu
++++ b/ggml/src/ggml-cuda/dflash2.cu
+@@ -316,7 +316,7 @@ static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tens
+ }
+ 
+ struct dflash2_rest_args {
+-    const char  * w; // Q4_U
++    const char  * w; // Q4_U or Q4_US
+     const float * h;
+     const u4_row              * rows;
+     const ggml_dflash2_column * columns;
+@@ -325,6 +325,7 @@ struct dflash2_rest_args {
+     int     nu;      // units per row
+     int     units[DFLASH2_REST];
+     int64_t n_rows;
++    bool    has_s;
+ };
+ 
+ // the part of h in each direction, one block per position
+@@ -369,6 +370,7 @@ static __device__ __forceinline__ float dflash2_rest(const dflash2_rest_args & a
+     const uint32_t * xq = (const uint32_t *) a.w + (i0*128 + lane/8*32 + r%8*4 + lane%4)*4 + lane/4%2*2 + r/8;
+     const half2    * xd = (const half2    *) (a.w + size*128) + i0*16 + r;
+     const uint8_t  * xm = (const uint8_t  *) (a.w + size*132) + i0*16 + r;
++    const uint8_t  * xs = a.has_s ? (const uint8_t *) (a.w + size*133) + i0*16 + r : nullptr;
+ 
+     uint32_t q[DFLASH2_REST];
+     float2   d[DFLASH2_REST];
+@@ -378,6 +380,9 @@ static __device__ __forceinline__ float dflash2_rest(const dflash2_rest_args & a
+         const int u = a.units[i];
+         q[i] = xq[u*512];
+         d[i] = __half22float2(xd[u*16]);
++        if (xs) {
++            d[i].x *= (float) xs[u*16];
++        }
+         m[i] = xm[u*16];
+     }
+     float sum = 0.0f;
+@@ -567,7 +572,7 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
+         ggml_cuda_pool_alloc<float> coef(ctx.pool(), n_tokens*8);
+ 
+         const dflash2_shortlist & sl = *ctx.dflash2_rows;
+-        dflash2_rest_args args = { (const char *) w->data, (const float *) dst->src[6]->data, sl.rows, sl.columns, coef.get(), {}, (int) w->ne[0]/256, {}, w->ne[1] };
++        dflash2_rest_args args = { (const char *) w->data, (const float *) dst->src[6]->data, sl.rows, sl.columns, coef.get(), {}, (int) w->ne[0]/256, {}, w->ne[1], w->type == GGML_TYPE_Q4_US };
+         std::copy(sl.scale, sl.scale + 6, args.scale);
+         std::copy(rest.begin(), rest.end(), args.units);
+ 
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 1788b63..508e47e 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -170,7 +170,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+ 
+-    if (src0->type == GGML_TYPE_Q4_U) { // see ggml_cuda_u4_try_fuse
++    if (src0->type == GGML_TYPE_Q4_U || src0->type == GGML_TYPE_Q4_US) { // see ggml_cuda_u4_try_fuse
+         return false;
+     }
+ 
+@@ -2844,7 +2844,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+         }
+         const ggml_tensor * src0 = node->src[0];
+         const ggml_tensor * src1 = node->src[1];
+-        if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_Q4_U || !ggml_is_contiguous(src1)) { // Q4_U has its own activation format
++        if (!ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_Q4_U || src0->type == GGML_TYPE_Q4_US || !ggml_is_contiguous(src1)) { // Q4_U/Q4_US has its own activation format
+             continue;
+         }
+         auto it = producers.find(ggml_cuda_convert_producer(src1));
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d90ac4a..aeb6c16 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3686,7 +3686,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             {
+                 struct ggml_tensor * a = op->src[0];
+                 struct ggml_tensor * b = op->src[1];
+-                if (a->type == GGML_TYPE_Q4_U) {
++                if (a->type == GGML_TYPE_Q4_U || a->type == GGML_TYPE_Q4_US) {
+                     return ggml_cuda_u4_supported(op);
+                 }
+                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index c7b5a54..84cd0ba 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -859,7 +859,7 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         ggml_cuda_bf16_mul_mat(ctx, dst);
+         return;
+     }
+-    if (dst->src[0]->type == GGML_TYPE_Q4_U) {
++    if (dst->src[0]->type == GGML_TYPE_Q4_U || dst->src[0]->type == GGML_TYPE_Q4_US) {
+         ggml_cuda_u4_mul_mat(ctx, dst);
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/smallops.cu b/ggml/src/ggml-cuda/smallops.cu
+index be8f2af..644722c 100644
+--- a/ggml/src/ggml-cuda/smallops.cu
++++ b/ggml/src/ggml-cuda/smallops.cu
+@@ -268,8 +268,9 @@ static bool so_match_norms(const ggml_cgraph * cgraph, const int i, so_norms & m
+     memcpy(&m.eps1, n1->op_params, sizeof(float));
+     memcpy(&m.eps2, n2->op_params, sizeof(float));
+     m.last = g.at[g.n - 1];
+-    // the kernels read a row (or unit) completely before they write it, so outputs may replace inputs in place
+-    return so_disjoint(m.sum, { m.x, m.res }, m.sum) && so_disjoint(m.out, { m.x, m.res }, m.out) && !ggml_cuda_tensors_overlap(m.sum, m.out);
++    // the kernels read a row (or unit) completely before they write it, so m.sum may replace an input in place;
++    // m.out is only written by the non-U4 fallback (so_fuse_norms checks m.out overlap there).
++    return so_disjoint(m.sum, { m.x, m.res }, m.sum);
+ }
+ 
+ //
+@@ -407,7 +408,7 @@ static int so_fuse_norms(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
+         ggml_cuda_u4_launch(ctx, plan, act.ptr);
+         return plan.last - i;
+     }
+-    if (ggml_nrows(m.x) < 5) { // the matmuls use the q8_1 copy of the unfused norm
++    if (ggml_nrows(m.x) < 5 || !so_disjoint(m.out, { m.x, m.res }, m.out) || ggml_cuda_tensors_overlap(m.sum, m.out)) {
+         return 0;
+     }
+     const ggml_cuda_kernel_launch_params params(dim3(ggml_nrows(m.x), 1, 1), dim3(1024, 1, 1), 0, ctx.stream());
+diff --git a/ggml/src/ggml-cuda/u4-kernels.cuh b/ggml/src/ggml-cuda/u4-kernels.cuh
+index 5042548..ac93228 100644
+--- a/ggml/src/ggml-cuda/u4-kernels.cuh
++++ b/ggml/src/ggml-cuda/u4-kernels.cuh
+@@ -198,7 +198,7 @@ static __device__ __forceinline__ void u4_mma(int (&c)[4], const int4 & a, const
+ // swiglu: dst = silu(mat 0)*(mat 1), half of the nt tiles belong to each matrix.
+ // lora:   dst += lora_b*(lora_a*x), only with one matrix.
+ // clamp:  no effect on the result. It stops the compiler from keeping a pointer per load, which decides how many blocks fit into an SM.
+-template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
++template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false, bool has_s = false>
+ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+         const __grid_constant__ u4_mats mats, const u4_act<P> * act, const float * lora_b, const float lora_scale, const int nu, const int ncol) {
+     extern __shared__ float shmem[];
+@@ -219,6 +219,7 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+     const int4     * xq[nt];
+     const uint32_t * xd[nt];
+     const uint8_t  * xm[nt];
++    const uint8_t  * xs[nt];
+     float lb[nt][2];
+ #pragma unroll
+     for (int k = 0; k < nt; k++) {
+@@ -229,6 +230,9 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+         xq[k] = (const int4     *) w + (int64_t) tile*nu*128 + lane;
+         xd[k] = (const uint32_t *) (w + size*128) + i;
+         xm[k] = (const uint8_t  *) (w + size*132) + i;
++        if constexpr (has_s) {
++            xs[k] = (const uint8_t *) (w + size*133) + i;
++        }
+         if constexpr (lora) {
+             lb[k][0] = lora_scale*lora_b[tile*16 + g];
+             lb[k][1] = lora_scale*lora_b[tile*16 + g + 8];
+@@ -260,7 +264,11 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+ #pragma unroll
+             for (int r = 0; r < 2; r++) {
+                 const half2 dm = *(const half2 *) (xd[k] + u*16 + 8*r);
+-                d[k][r] = __low2float(dm);
++                if constexpr (has_s) {
++                    d[k][r] = __low2float(dm)*(float) xs[k][u*16 + 8*r];
++                } else {
++                    d[k][r] = __low2float(dm);
++                }
+                 m[k][r] = fmaf(8.0f, d[k][r], -__high2float(dm)*(float) xm[k][u*16 + 8*r]);
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
+index 7770f43..a067a9f 100644
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -56,10 +56,10 @@ struct u4_kernel {
+     int nbytes_shared;
+ };
+ 
+-template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
++template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false, bool has_s = false>
+ static u4_kernel<P> u4_get_kernel() {
+     static const u4_kernel<P> k = [] {
+-        u4_kernel<P> r = { u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part>, ncg, (swiglu ? nt/2 : nt)*nv, nw*nv,
++        u4_kernel<P> r = { u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part, has_s>, ncg, (swiglu ? nt/2 : nt)*nv, nw*nv,
+             std::max(1, (nw - 1)*nv*nt*ncg*4*32)*(int) sizeof(float) };
+         CUDA_CHECK(cudaFuncSetAttribute(r.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, r.nbytes_shared));
+         return r;
+@@ -71,54 +71,57 @@ static int u4_ncg(const int ncol, const bool swiglu) {
+     return ncol <= 32 ? (ncol + 7)/8 : swiglu || ggml_cuda_u4_planes() == 3 ? 4 : 8;
+ }
+ 
+-// fastest configurations on an RTX 3090
+-template <int P>
++// fastest configurations on an RTX 3090 (has_s=false: Q4_U, has_s=true: Q4_US for UD-Q4_K_XL / Q4_K_M)
++template <int P, bool has_s = false>
+ static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora) {
+     constexpr bool p3 = P == 3;
+     if (swiglu) {
+         switch (u4_ncg(ncol, swiglu)) {
+-            case 1:  return u4_get_kernel<P, 1, 2, p3 ? 2 : 4, 1, false, true, false>();
+-            case 2:  return u4_get_kernel<P, 2, 4, 2, 1, true,  true, false>();
+-            case 3:  return u4_get_kernel<P, 3, 4, 2, 1, true,  true, false>();
+-            default: return ncol > 32 ? u4_get_kernel<P, 4, 4, 1, 4, false, true, false>() :
+-                                        u4_get_kernel<P, 4, p3 ? 4 : 2, p3 ? 2 : 3, 1, p3, true, false>();
++            case 1:  return u4_get_kernel<P, 1, 2, p3 ? 2 : 4, 1, false, true, false, false, has_s>();
++            case 2:  return u4_get_kernel<P, 2, 4, 2, 1, true,  true, false, false, has_s>();
++            case 3:  return u4_get_kernel<P, 3, 4, 2, 1, true,  true, false, false, has_s>();
++            default: return ncol > 32 ? u4_get_kernel<P, 4, 4, 1, 4, false, true, false, false, has_s>() :
++                                        u4_get_kernel<P, 4, p3 ? 4 : 2, p3 ? 2 : 3, 1, p3, true, false, false, has_s>();
+         }
+     }
+     if (lora) {
+         switch (u4_ncg(ncol, swiglu)) {
+-            case 1:  return u4_get_kernel<P, 1, p3 ? 1 : 2, p3 ? 2 : 4, 1, false, false, true>();
+-            case 2:  return u4_get_kernel<P, 2, 2, p3 ? 3 : 4, 1, !p3,   false, true>();
+-            case 3:  return u4_get_kernel<P, 3, 2, 4, 1, true,  false, true>();
++            case 1:  return u4_get_kernel<P, 1, p3 ? 1 : 2, p3 ? 2 : 4, 1, false, false, true, false, has_s>();
++            case 2:  return u4_get_kernel<P, 2, 2, p3 ? 3 : 4, 1, !p3,   false, true, false, has_s>();
++            case 3:  return u4_get_kernel<P, 3, 2, 4, 1, true,  false, true, false, has_s>();
+             case 4:
+                 if (ncol <= 32) {
+-                    return u4_get_kernel<P, 4, p3 ? 3 : 2, 4, 1, true, false, true>();
++                    return u4_get_kernel<P, 4, p3 ? 3 : 2, 4, 1, true, false, true, false, has_s>();
+                 }
+                 [[fallthrough]];
+-            default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, true>();
++            default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, true, false, has_s>();
+         }
+     }
+     switch (u4_ncg(ncol, swiglu)) {
+-        case 1:  return u4_get_kernel<P, 1, 1, 2, 1, false, false, false>();
+-        case 2:  return u4_get_kernel<P, 2, p3 ? 2 : 4, p3 ? 3 : 4, 1, !p3, false, false>();
+-        case 3:  return u4_get_kernel<P, 3, 4, 4, 1, true,  false, false>();
++        case 1:  return u4_get_kernel<P, 1, 1, 2, 1, false, false, false, false, has_s>();
++        case 2:  return u4_get_kernel<P, 2, p3 ? 2 : 4, p3 ? 3 : 4, 1, !p3, false, false, false, has_s>();
++        case 3:  return u4_get_kernel<P, 3, 4, 4, 1, true,  false, false, false, has_s>();
+         case 4:
+             if (ncol <= 32) {
+-                return u4_get_kernel<P, 4, p3 ? 2 : 4, p3 ? 3 : 4, 1, p3, false, false>();
++                return u4_get_kernel<P, 4, p3 ? 2 : 4, p3 ? 3 : 4, 1, p3, false, false, false, has_s>();
+             }
+             [[fallthrough]];
+-        default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, false>();
++        default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, false, false, has_s>();
+     }
+ }
+ 
+ template <int P>
+ static u4_kernel<P> u4_select(const ggml_cuda_u4_plan & plan) {
+-    return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>() : u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
++    if (plan.has_s) {
++        return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true, true>() : u4_select<P, true>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
++    }
++    return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true, false>() : u4_select<P, false>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
+ }
+ 
+ bool ggml_cuda_u4_supported(const ggml_tensor * op) {
+     const ggml_tensor * w = op->src[0];
+     const ggml_tensor * x = op->src[1];
+-    return op->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_Q4_U && w->view_src == nullptr && w->ne[1] % 16 == 0 && w->ne[2]*w->ne[3] == 1 &&
++    return op->op == GGML_OP_MUL_MAT && (w->type == GGML_TYPE_Q4_U || w->type == GGML_TYPE_Q4_US) && w->view_src == nullptr && w->ne[1] % 16 == 0 && w->ne[2]*w->ne[3] == 1 &&
+         op->src[2] == nullptr && op->src[3] == nullptr &&
+         x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 && (x->ne[2]*x->ne[3] == 1 || ggml_is_contiguous(x)) &&
+         op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+@@ -202,6 +205,7 @@ void ggml_cuda_u4_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
+         return;
+     }
+     ggml_cuda_u4_plan plan;
++    plan.has_s = (dst->src[0]->type == GGML_TYPE_Q4_US);
+     u4_add(plan.mats, dst, dst);
+     u4_set_x(plan, dst->src[1]);
+     u4_run(ctx, plan, source);
+@@ -210,6 +214,7 @@ void ggml_cuda_u4_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
+ void ggml_cuda_u4_mul_vec(cudaStream_t stream, const ggml_tensor * w, const float * x, float * y) {
+     const int nu    = w->ne[0]/256;
+     const int tiles = w->ne[1]/16;
++    const bool has_s = (w->type == GGML_TYPE_Q4_US);
+     u4_mats mats{};
+     mats.w    [0] = (const char *) w->data;
+     mats.dst  [0] = y;
+@@ -219,7 +224,7 @@ void ggml_cuda_u4_mul_vec(cudaStream_t stream, const ggml_tensor * w, const floa
+     char * act;
+     CUDA_CHECK(cudaMalloc(&act, nu*sizeof(u4_act<4>)));
+     ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
+-        const auto k = u4_select<planes()>(1, false, false);
++        const auto k = has_s ? u4_select<planes(), true>(1, false, false) : u4_select<planes(), false>(1, false, false);
+         u4_quantize<planes()><<<dim3(nu, 1), dim3(32, 8), 0, stream>>>(x, w->ne[0], nullptr, a, nu, 1, 1);
+         k.fn<<<dim3(1, (tiles + k.tiles - 1)/k.tiles), dim3(32, k.warps), k.nbytes_shared, stream>>>(mats, a, nullptr, 0.0f, nu, 1);
+     });
+@@ -230,6 +235,7 @@ void ggml_cuda_u4_mul_vec(cudaStream_t stream, const ggml_tensor * w, const floa
+ void ggml_cuda_u4_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const uint32_t units, const u4_row * rows, const float * coef, u4_max * maxima) {
+     GGML_ASSERT(ggml_nrows(dst) <= 16);
+     ggml_cuda_u4_plan plan;
++    plan.has_s = (dst->src[0]->type == GGML_TYPE_Q4_US);
+     u4_add(plan.mats, dst, dst);
+     plan.mats.maxima = maxima;
+     plan.mats.rows   = rows;
+@@ -252,7 +258,7 @@ static bool u4_fusion_enabled() {
+ }
+ 
+ bool ggml_cuda_u4_is_mm(const ggml_tensor * t) {
+-    return t->op == GGML_OP_MUL_MAT && t->src[0]->type == GGML_TYPE_Q4_U && ggml_get_op_params_i32(t, 2) == 0;
++    return t->op == GGML_OP_MUL_MAT && (t->src[0]->type == GGML_TYPE_Q4_U || t->src[0]->type == GGML_TYPE_Q4_US) && ggml_get_op_params_i32(t, 2) == 0;
+ }
+ 
+ static bool u4_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+@@ -264,6 +270,8 @@ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u
+     if (!ggml_cuda_u4_is_mm(mm) || !u4_fusion_enabled()) {
+         return false;
+     }
++    const ggml_type wtype = mm->src[0]->type;
++    plan.has_s = (wtype == GGML_TYPE_Q4_US);
+     u4_mats & mats = plan.mats;
+ 
+     const ggml_op ops_glu[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+@@ -272,7 +280,7 @@ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u
+         const ggml_tensor * glu  = cgraph->nodes[i + 2];
+         const ggml_tensor * gate = glu->src[0];
+         const ggml_tensor * up   = glu->src[1];
+-        if (up != nullptr && ggml_cuda_u4_is_mm(gate) && ggml_cuda_u4_is_mm(up) && gate != up && gate->src[1] == up->src[1] && ggml_are_same_shape(gate, up) &&
++        if (up != nullptr && ggml_cuda_u4_is_mm(gate) && ggml_cuda_u4_is_mm(up) && gate->src[0]->type == wtype && up->src[0]->type == wtype && gate != up && gate->src[1] == up->src[1] && ggml_are_same_shape(gate, up) &&
+                 ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu)) {
+             u4_add(mats, gate, glu);
+             u4_add(mats, up,   glu);
+@@ -315,7 +323,7 @@ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u
+         if (ggml_cuda_is_view_or_noop(node)) {
+             continue;
+         }
+-        if (!ggml_cuda_u4_is_mm(node) || node->src[1] != mm->src[1] ||
++        if (!ggml_cuda_u4_is_mm(node) || node->src[0]->type != wtype || node->src[1] != mm->src[1] ||
+                 std::any_of(group, group + mats.n, [&](const ggml_tensor * t) { return u4_overlap(t, node); })) {
+             break;
+         }
+diff --git a/ggml/src/ggml-cuda/u4.cuh b/ggml/src/ggml-cuda/u4.cuh
+index ecd2813..6464712 100644
+--- a/ggml/src/ggml-cuda/u4.cuh
++++ b/ggml/src/ggml-cuda/u4.cuh
+@@ -39,6 +39,7 @@ struct ggml_cuda_u4_plan {
+     const float * lora_b = nullptr;
+     float lora_scale     = 0.0f;
+     bool  swiglu         = false;
++    bool  has_s          = false;
+     int   n_reads        = 0; // reads of x by the planned nodes
+     int   last           = 0; // last node
+     int   nu   = 0;           // units of 256 values per column
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 78acf04..6064874 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -948,6 +948,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+         .type_size                = 133,
+         .is_quantized             = true,
+     },
++    [GGML_TYPE_Q4_US] = {
++        .type_name                = "q4_us",
++        .blck_size                = QK_K,
++        .type_size                = 134,
++        .is_quantized             = true,
++    },
+     [GGML_TYPE_PTQ1_0] = {
+         .type_name                = "ptq1_0",
+         .blck_size                = QK_PTQ1_0,
+@@ -6805,7 +6811,7 @@ void ggml_dflash2_lattice_set_partial(
+     struct ggml_tensor * logits = a->src[0];
+ 
+     GGML_ASSERT(a->op == GGML_OP_DFLASH2_LATTICE);
+-    GGML_ASSERT(logits->op == GGML_OP_MUL_MAT && logits->src[0]->type == GGML_TYPE_Q4_U);
++    GGML_ASSERT(logits->op == GGML_OP_MUL_MAT && (logits->src[0]->type == GGML_TYPE_Q4_U || logits->src[0]->type == GGML_TYPE_Q4_US));
+ 
+     ggml_set_op_params_i32(logits, 2, units);
+     ggml_set_op_params_i32(a, 3, units);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 45f8d42..d246401 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4237,6 +4237,14 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
+     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+ 
++    // Expand device tree-mask ops up front so they don't split the first SWA/full layer's attention fusion.
++    if (inp->self_attn_mask.tree) {
++        ggml_build_forward_expand(gf, inp->self_attn_mask.raw);
++    }
++    if (inp->self_attn_mask_swa.tree) {
++        ggml_build_forward_expand(gf, inp->self_attn_mask_swa.raw);
++    }
++
+     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
+ }
+ 
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 331b5f2..4ce21b2 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1471,8 +1471,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+                 if (!mapping) {
+                     mapping = std::make_unique<llama_mmap>(files[w.idx].get());
+                 }
+-                if (q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256)) {
++                const uint8_t * ptr = (const uint8_t *) mapping->addr() + w.offs;
++                const int64_t   nb  = ggml_nelements(t_meta)/256;
++                if (q4u_is_uniform(ptr, nb)) {
+                     *t_meta = t_q4u;
++                } else if (q4us_is_uniform(ptr, nb)) {
++                    ggml_tensor t_q4us = *t_meta;
++                    t_q4us.type  = GGML_TYPE_Q4_US;
++                    t_q4us.nb[0] = ggml_type_size(GGML_TYPE_Q4_US);
++                    t_q4us.nb[1] = ggml_row_size(GGML_TYPE_Q4_US, t_q4us.ne[0]);
++                    t_q4us.nb[2] = t_q4us.nb[3] = t_q4us.nb[1]*t_q4us.ne[1];
++                    if (weight_buft_supported(hparams, &t_q4us, nullptr, op, buft, buft_dev)) {
++                        *t_meta = t_q4us;
++                    }
+                 }
+             }
+         }
+@@ -1937,20 +1948,29 @@ bool llama_model_loader::load_all_data(
+                 }));
+             }
+ 
+-            if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
++            if ((cur->type == GGML_TYPE_Q4_U || cur->type == GGML_TYPE_Q4_US) && weight->tensor->type == GGML_TYPE_Q4_K) {
++                const bool    has_s    = (cur->type == GGML_TYPE_Q4_US);
++                const size_t  bsize    = has_s ? 134 : 133;
+                 const int64_t nu       = cur->ne[0]/256;
+                 const int64_t n_groups = cur->ne[1]/16;
+-                const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*133), 1, n_groups);
+-                std::vector<uint8_t> tmp(n_slice*nu*16*133);
++                const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*bsize), 1, n_groups);
++                std::vector<uint8_t> tmp(n_slice*nu*16*bsize);
+                 for (int64_t i = 0; i < n_groups; i += n_slice) {
+                     const int64_t n  = std::min(n_slice, n_groups - i);
+                     const size_t  nb = n*nu*16; // blocks
+                     const size_t  ib = i*nu*16;
+                     const size_t  nt = n_groups*nu*16;
+-                    q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132);
++                    if (has_s) {
++                        q4us_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132, tmp.data() + nb*133);
++                    } else {
++                        q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132);
++                    }
+                     ggml_backend_tensor_set(cur, tmp.data(),          ib*128,          nb*128);
+                     ggml_backend_tensor_set(cur, tmp.data() + nb*128, nt*128 + ib*4,   nb*4);
+                     ggml_backend_tensor_set(cur, tmp.data() + nb*132, nt*132 + ib,     nb);
++                    if (has_s) {
++                        ggml_backend_tensor_set(cur, tmp.data() + nb*133, nt*133 + ib, nb);
++                    }
+                 }
+                 size_done += n_size;
+                 continue;
+diff --git a/src/llama-q4u.h b/src/llama-q4u.h
+index 0593e42..f536faa 100644
+--- a/src/llama-q4u.h
++++ b/src/llama-q4u.h
+@@ -69,3 +69,45 @@ static inline void q4u_from_q4k(const uint8_t * data, int64_t nu, int64_t n_grou
+         }
+     });
+ }
++
++// true if all 8 scales are equal (any s in 0..63) and all 8 mins are equal in every block (UD-Q4_K_XL / Q4_K_M)
++static inline bool q4us_is_uniform(const uint8_t * data, int64_t n_blocks) {
++    constexpr int64_t chunk = 1 << 15;
++    std::atomic<bool> ok{true};
++    q4u_parallel_for((n_blocks + chunk - 1)/chunk, [&](int64_t c) {
++        for (int64_t i = c*chunk; ok && i < std::min(n_blocks, (c + 1)*chunk); ++i) {
++            const uint8_t * sc = data + i*Q4K_BLOCK_SIZE + 4;
++            const uint32_t  s  = sc[0] & 63;
++            const uint32_t  m  = sc[4] & 63;
++            uint32_t v[3];
++            memcpy(v, sc, sizeof(v));
++            constexpr uint32_t all = 0x01010101u;
++            if (v[0] != all*((s >> 4) << 6 | s) || v[1] != all*((m >> 4) << 6 | m) || v[2] != all*((m & 15) << 4 | (s & 15))) {
++                ok = false;
++            }
++        }
++    });
++    return ok;
++}
++
++// converts groups of 16 rows into GGML_TYPE_Q4_US (same layout as Q4_U plus xs = s)
++static inline void q4us_from_q4k(const uint8_t * data, int64_t nu, int64_t n_groups, uint32_t * xq, uint32_t * xd, uint8_t * xm, uint8_t * xs) {
++    q4u_parallel_for(n_groups, [&](int64_t ig) {
++        for (int64_t i = 0; i < 16*nu; ++i) {
++            const int64_t   r = i/nu, u = i%nu;
++            const uint8_t * b = data + (ig*16*nu + i)*Q4K_BLOCK_SIZE;
++            memcpy(&xd[(ig*nu + u)*16 + r], b, 4);
++            xm[(ig*nu + u)*16 + r] = b[8] & 63;
++            xs[(ig*nu + u)*16 + r] = b[4] & 63;
++            for (int j = 0; j < 4; ++j) {
++                uint32_t q[8];
++                memcpy(q, b + 16 + 32*j, 32);
++                for (int t = 0; t < 4; ++t) {
++                    uint32_t * x = xq + ((ig*nu + u)*128 + j*32 + (r%8)*4 + t)*4 + r/8;
++                    x[0] = q[t]     ^ 0x88888888u;
++                    x[2] = q[t + 4] ^ 0x88888888u;
++                }
++            }
++        }
++    });
++}
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index aa2daf6..5720dc8 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -289,7 +289,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+ 
+     // only for the type and width this was measured with, one block, and if nobody else reads the logits
+     const ggml_tensor * w = get_lm_head(*this, model);
+-    const bool partial = (ggml_draftopt() & 256) && w->type == GGML_TYPE_Q4_U && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
++    const bool partial = (ggml_draftopt() & 256) && (w->type == GGML_TYPE_Q4_U || w->type == GGML_TYPE_Q4_US) && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
+         res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w;
+ 
+     build_dflash2_selector(*this, model, inp_tokens, partial);

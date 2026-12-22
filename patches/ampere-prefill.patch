@@ -1,0 +1,225 @@
+--- a/ggml\src\ggml-cuda\u4-kernels.cuh
++++ b/ggml\src\ggml-cuda\u4-kernels.cuh
+@@ -392,3 +392,150 @@
+         }
+     }
+ }
++
++// Amperite-ported sm_86 shared-memory tiled prefill GEMM for Q4_U / Q4_US (ncol >= 64).
++// Each 256-thread block (8 warps) covers 128 output rows (8 x 16) x 64 tokens (8 column groups x 8 tokens).
++// Activations (P=1: 4-bit W4A4, P=2: 8-bit W4A8) are staged once per K-unit in shared memory and reused across all 8 warps.
++template <int P, bool swiglu, bool has_s>
++static __global__ void __launch_bounds__(256) ampere_prefill_mul_mat(
++        const __grid_constant__ u4_mats mats, const u4_act<P> * __restrict__ act, const int nu, const int ncol) {
++    __shared__ u4_act<P> sh[8];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
++
++    int im = 0, btile = blockIdx.y;
++    if constexpr (!swiglu) {
++        while (btile >= (mats.tiles[im] + 7)/8) {
++            btile -= (mats.tiles[im++] + 7)/8;
++        }
++    }
++    const int tiles = mats.tiles[im];
++    const int tile  = btile*8 + warp;
++    const bool valid_tile = tile < tiles;
++
++    act += (int64_t) blockIdx.x*nu*8;
++
++    const char * w0 = mats.w[swiglu ? 0 : im];
++    const int64_t size = (int64_t) tiles*nu*16;
++    const int64_t md_base = (int64_t) tile*nu*16 + g;
++    const int4     * xq0 = (const int4     *) w0 + (int64_t) tile*nu*128 + lane;
++    const uint32_t * xd0 = (const uint32_t *) (w0 + size*128) + md_base;
++    const uint8_t  * xm0 = (const uint8_t  *) (w0 + size*132) + md_base;
++    const uint8_t  * xs0 = has_s ? (const uint8_t *) (w0 + size*133) + md_base : nullptr;
++
++    const int4     * xq1 = nullptr;
++    const uint32_t * xd1 = nullptr;
++    const uint8_t  * xm1 = nullptr;
++    const uint8_t  * xs1 = nullptr;
++    if constexpr (swiglu) {
++        const char * w1 = mats.w[1];
++        xq1 = (const int4     *) w1 + (int64_t) tile*nu*128 + lane;
++        xd1 = (const uint32_t *) (w1 + size*128) + md_base;
++        xm1 = (const uint8_t  *) (w1 + size*132) + md_base;
++        if constexpr (has_s) {
++            xs1 = (const uint8_t *) (w1 + size*133) + md_base;
++        }
++    }
++
++    float acc[8][4] = {};
++    float acc_up[8][4];
++    if constexpr (swiglu) {
++#pragma unroll
++        for (int c = 0; c < 8; c++) {
++#pragma unroll
++            for (int i = 0; i < 4; i++) {
++                acc_up[c][i] = 0.0f;
++            }
++        }
++    }
++
++    auto run_tile = [&](const int4 * xq, const uint32_t * xd, const uint8_t * xm, const uint8_t * xs,
++                        const int u, float (&out)[8][4]) {
++        int4 x[4];
++#pragma unroll
++        for (int j = 0; j < 4; j++) {
++            x[j] = u4_load(xq + (int64_t) u*128 + j*32);
++        }
++        float d[2], m[2];
++#pragma unroll
++        for (int r = 0; r < 2; r++) {
++            const half2 dm = *(const half2 *) (xd + u*16 + 8*r);
++            if constexpr (has_s) {
++                d[r] = __low2float(dm)*(float) xs[u*16 + 8*r];
++            } else {
++                d[r] = __low2float(dm);
++            }
++            m[r] = fmaf(8.0f, d[r], -__high2float(dm)*(float) xm[u*16 + 8*r]);
++        }
++#pragma unroll
++        for (int c = 0; c < 8; c++) {
++            int q[4] = {0, 0, 0, 0};
++#pragma unroll
++            for (int p = P - 1; p >= 0; p--) {
++                if constexpr (P > 1) {
++                    if (p < P - 1) {
++#pragma unroll
++                        for (int i = 0; i < 4; i++) {
++                            q[i] <<= 4;
++                        }
++                    }
++                }
++                const int4 ba = sh[c].q[p][0][lane];
++                const int4 bb = sh[c].q[p][1][lane];
++                if (p == P - 1) {
++                    u4_mma<true >(q, x[0], ba.x, ba.y);
++                    u4_mma<true >(q, x[1], ba.z, ba.w);
++                    u4_mma<true >(q, x[2], bb.x, bb.y);
++                    u4_mma<true >(q, x[3], bb.z, bb.w);
++                } else {
++                    u4_mma<false>(q, x[0], ba.x, ba.y);
++                    u4_mma<false>(q, x[1], ba.z, ba.w);
++                    u4_mma<false>(q, x[2], bb.x, bb.y);
++                    u4_mma<false>(q, x[3], bb.z, bb.w);
++                }
++            }
++            const float4 sv = sh[c].s[t];
++            out[c][0] += d[0]*(sv.x*(float) q[0]) + m[0]*sv.z;
++            out[c][1] += d[0]*(sv.y*(float) q[1]) + m[0]*sv.w;
++            out[c][2] += d[1]*(sv.x*(float) q[2]) + m[1]*sv.z;
++            out[c][3] += d[1]*(sv.y*(float) q[3]) + m[1]*sv.w;
++        }
++    };
++
++    for (int u = 0; u < nu; u++) {
++        const int4 * src = (const int4 *) (act + (int64_t) u*8);
++        int4 * dst_sh = (int4 *) sh;
++        constexpr int N4 = 8*(int) sizeof(u4_act<P>)/16;
++        for (int i = tid; i < N4; i += 256) {
++            dst_sh[i] = src[i];
++        }
++        __syncthreads();
++        if (valid_tile) {
++            run_tile(xq0, xd0, xm0, xs0, u, acc);
++            if constexpr (swiglu) {
++                run_tile(xq1, xd1, xm1, xs1, u, acc_up);
++            }
++        }
++        __syncthreads();
++    }
++
++    if (!valid_tile) {
++        return;
++    }
++    float * dst = mats.dst[im];
++    const int tok0 = blockIdx.x*64;
++#pragma unroll
++    for (int c = 0; c < 8; c++) {
++        const int col0 = tok0 + c*8 + 2*t;
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            const int col = col0 + (i & 1);
++            if (col < ncol) {
++                float f = acc[c][i];
++                if constexpr (swiglu) {
++                    f = f/(1.0f + __expf(-f))*acc_up[c][i];
++                }
++                dst[(int64_t) col*tiles*16 + tile*16 + g + 8*(i/2)] = f;
++            }
++        }
++    }
++}
+--- a/ggml\src\ggml-cuda\u4.cu
++++ b/ggml\src\ggml-cuda\u4.cu
+@@ -170,8 +170,69 @@
+     return (size_t) plan.nu*u4_groups(plan)*(ggml_cuda_u4_planes() == 3 ? sizeof(u4_act<3>) : sizeof(u4_act<4>));
+ }
+ 
++static int ampere_prefill_planes() {
++    static const int p = [] {
++        const char * env = getenv("AMPERE_PREFILL_BITS");
++        if (!env || env[0] == '\0') {
++            return 1; // default: W4A4 (4-bit activations, Amperite prefill mode)
++        }
++        const int bits = atoi(env);
++        if (bits == 4) return 1;
++        if (bits == 8) return 2;
++        return 0; // disabled (use stock 12/16-bit u4_mul_mat)
++    }();
++    return p;
++}
++
++static int ampere_prefill_min_n() {
++    static const int n = [] {
++        const char * env = getenv("AMPERE_PREFILL_MIN_N");
++        return env && env[0] != '\0' ? atoi(env) : 64;
++    }();
++    return n;
++}
++
++template <int P>
++static void ampere_prefill_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan) {
++    const int nsets   = (plan.ncol + 63)/64;
++    const int ngroups = nsets*8;
++    int blocks = 0;
++    for (int i = 0; i < (plan.swiglu ? 1 : plan.mats.n); ++i) {
++        blocks += (plan.mats.tiles[i] + 7)/8;
++    }
++    ggml_cuda_pool_alloc<u4_act<P>> act(ctx.pool(), (size_t) plan.nu*ngroups);
++    u4_quantize<P><<<dim3(plan.nu, ngroups), dim3(32, 8), 0, ctx.stream()>>>(
++        (const float *) plan.x->data, plan.x->nb[1]/sizeof(float), nullptr, act.get(), plan.nu, 8, plan.ncol);
++    const dim3 grid(nsets, blocks);
++    if (plan.swiglu) {
++        if (plan.has_s) {
++            ampere_prefill_mul_mat<P, true,  true ><<<grid, 256, 0, ctx.stream()>>>(plan.mats, act.get(), plan.nu, plan.ncol);
++        } else {
++            ampere_prefill_mul_mat<P, true,  false><<<grid, 256, 0, ctx.stream()>>>(plan.mats, act.get(), plan.nu, plan.ncol);
++        }
++    } else {
++        if (plan.has_s) {
++            ampere_prefill_mul_mat<P, false, true ><<<grid, 256, 0, ctx.stream()>>>(plan.mats, act.get(), plan.nu, plan.ncol);
++        } else {
++            ampere_prefill_mul_mat<P, false, false><<<grid, 256, 0, ctx.stream()>>>(plan.mats, act.get(), plan.nu, plan.ncol);
++        }
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ // The activations are quantized before dst is written, so dst can overlap src1.
+ static void u4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr) {
++    if (!source && !plan.lora_a && plan.mats.n_units == 0 && plan.ncol >= ampere_prefill_min_n()) {
++        const int p = ampere_prefill_planes();
++        if (p == 1) {
++            ampere_prefill_run<1>(ctx, plan);
++            return;
++        }
++        if (p == 2) {
++            ampere_prefill_run<2>(ctx, plan);
++            return;
++        }
++    }
+     ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
+     if (source) {
+         (*source)(act.get(), plan.nu, plan.ncg, u4_groups(plan));
