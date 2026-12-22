@@ -1,12 +1,34 @@
-# Ampere Turbo
+<div align="center">
 
-**NVIDIA Ampere (`sm_86`) 전용 하이브리드 GGUF 추론 엔진 및 웹 콘솔** — [`llama.cpp`](https://github.com/ggml-org/llama.cpp) 기반으로 [`glimmer-turbo`](https://github.com/NevermindNilas/glimmer-turbo)의 INT4 Tensor Core 디코드 경로, [`Amperite`](https://github.com/Artiik373/amperite)에서 이식한 공유 메모리 타일링 W4A4/W4A8 프리필 GEMM, 그리고 [`Basalt`](https://github.com/jesdga95/basalt) 스타일의 무의존성(zero-dependency) 웹 대시보드를 하나로 통합했습니다.
+<p>
+  <img src="assets/banner.svg" alt="ampere-turbo" width="760">
+</p>
 
-`License: MIT` · `CUDA 13.x` · `NVIDIA Ampere sm_86` · `Windows x64`
+<p>
+  <strong>NVIDIA Ampere (<code>sm_86</code>) 전용 하이브리드 GGUF 추론 엔진 — <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> 위에 <a href="https://github.com/NevermindNilas/glimmer-turbo">glimmer-turbo</a>, <a href="https://github.com/Artiik373/amperite">Amperite</a>, <a href="https://github.com/jesdga95/basalt">Basalt</a>를 결합했습니다.</strong>
+</p>
 
-**[English (README.md)](README.md)** | **한국어**
+<p>
+  <a href="LICENSE"><img src="assets/badge-license.svg" alt="License: MIT"></a>
+  <a href="#요구-사항"><img src="assets/badge-cuda.svg" alt="CUDA 13.x"></a>
+  <a href="#요구-사항"><img src="assets/badge-arch.svg" alt="Arch: Ampere sm_86"></a>
+  <a href="#빠른-시작"><img src="assets/badge-os.svg" alt="OS: Windows x64"></a>
+</p>
 
-[특징](#왜-ampere-turbo인가) · [벤치마크](#벤치마크) · [패치 스택](#아키텍처-및-패치-스택) · [빠른 시작](#빠른-시작) · [웹 대시보드](#웹-대시보드-및-프록시) · [튜닝 옵션](#환경-변수-튜닝) · [출처 및 라이선스](#출처-및-라이선스)
+<p>
+  <a href="#빠른-시작">빠른 시작</a> ·
+  <a href="#벤치마크">벤치마크</a> ·
+  <a href="#아키텍처-및-패치-스택">패치 스택</a> ·
+  <a href="#웹-대시보드-및-프록시">웹 대시보드</a> ·
+  <a href="#환경-변수-튜닝">튜닝 옵션</a> ·
+  <a href="#출처-및-라이선스">출처 및 라이선스</a>
+</p>
+
+<p>
+  <a href="README.md">English</a> · <strong>한국어</strong>
+</p>
+
+</div>
 
 ---
 

@@ -1,12 +1,34 @@
-# Ampere Turbo
+<div align="center">
 
-**Hybrid GGUF inference engine and web console for NVIDIA Ampere (`sm_86`)** — combining [`glimmer-turbo`](https://github.com/NevermindNilas/glimmer-turbo)'s INT4 Tensor Core decode path, [`Amperite`](https://github.com/Artiik373/amperite)-ported shared-memory tiled W4A4/W4A8 prefill GEMM, and a [`Basalt`](https://github.com/jesdga95/basalt)-inspired zero-dependency web dashboard on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
+<p>
+  <img src="assets/banner.svg" alt="ampere-turbo" width="760">
+</p>
 
-`License: MIT` · `CUDA 13.x` · `NVIDIA Ampere sm_86` · `Windows x64`
+<p>
+  <strong>Hybrid GGUF inference engine for NVIDIA Ampere (<code>sm_86</code>) — combining <a href="https://github.com/NevermindNilas/glimmer-turbo">glimmer-turbo</a>, <a href="https://github.com/Artiik373/amperite">Amperite</a>, and <a href="https://github.com/jesdga95/basalt">Basalt</a> on <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>.</strong>
+</p>
 
-**English** | **[한국어 (README_ko.md)](README_ko.md)**
+<p>
+  <a href="LICENSE"><img src="assets/badge-license.svg" alt="License: MIT"></a>
+  <a href="#requirements"><img src="assets/badge-cuda.svg" alt="CUDA 13.x"></a>
+  <a href="#requirements"><img src="assets/badge-arch.svg" alt="Arch: Ampere sm_86"></a>
+  <a href="#quick-start"><img src="assets/badge-os.svg" alt="OS: Windows x64"></a>
+</p>
 
-[Why Ampere Turbo?](#why-ampere-turbo) · [Benchmarks](#benchmarks) · [Patch Stack](#architecture--patch-stack) · [Quick Start](#quick-start) · [Web Dashboard](#web-dashboard--proxy) · [Tuning](#tuning-environment-variables) · [Credits & License](#credits--license)
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#architecture--patch-stack">Patch Stack</a> ·
+  <a href="#web-dashboard--proxy">Dashboard</a> ·
+  <a href="#tuning-environment-variables">Tuning</a> ·
+  <a href="#credits--license">Credits &amp; License</a>
+</p>
+
+<p>
+  <strong>English</strong> · <a href="README_ko.md">한국어</a>
+</p>
+
+</div>
 
 ---
 
