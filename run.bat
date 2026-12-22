@@ -7,7 +7,7 @@ if not defined MODELS set "MODELS=%ROOT%\models"
 if not defined MMPROJ_DIR set "MMPROJ_DIR=%ROOT%\mmproj"
 if not defined MODEL set "MODEL=ud"
 if not defined CTX set "CTX=262144"
-if not defined REASONING_BUDGET set "REASONING_BUDGET=16384"
+if not defined REASONING_BUDGET set "REASONING_BUDGET=-1"
 if not defined HOST set "HOST=127.0.0.1"
 if not defined PORT set "PORT=8080"
 

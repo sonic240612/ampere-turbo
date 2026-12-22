@@ -806,6 +806,107 @@ class AmpereTurboService:
             return self.attach_url
         return f"{_SCHEME}://{self.backend_host}:{self.backend_port}"
 
+    @staticmethod
+    def _estimate_prompt_tokens(req_obj: dict, image_max_tokens: int = 4096) -> int:
+        chars = 0
+        images = 0
+        for msg in req_obj.get("messages") or []:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                chars += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = part.get("type")
+                    if ptype in ("image_url", "input_image", "image"):
+                        images += 1
+                    else:
+                        txt = part.get("text")
+                        if isinstance(txt, str):
+                            chars += len(txt)
+            if msg.get("tool_calls"):
+                try:
+                    chars += len(json.dumps(msg["tool_calls"], ensure_ascii=False))
+                except Exception:
+                    pass
+        if req_obj.get("tools"):
+            try:
+                chars += len(json.dumps(req_obj["tools"], ensure_ascii=False))
+            except Exception:
+                pass
+        return max(16, (chars // 3) + images * image_max_tokens + 64)
+
+    def apply_dynamic_reasoning_budget(self, req_obj: dict) -> bool:
+        """Amperite-style dynamic reasoning budget (answer_room='auto', fit_max_tokens) up to full context."""
+        m = self.model_map.get(self.current_model_id) or {}
+        ctx_limit = int(m.get("context", 262144))
+        img_toks = int(m.get("image_max_tokens", 4096))
+        answer_room = m.get("answer_room", "auto")
+        fit_max = bool(m.get("fit_max_tokens", True))
+        cfg_rb = m.get("reasoning_budget", "auto")
+
+        prompt_est = self._estimate_prompt_tokens(req_obj, img_toks)
+        remaining = max(64, ctx_limit - prompt_est)
+        mutated = False
+
+        max_key = None
+        req_max = None
+        for k in ("max_completion_tokens", "max_tokens"):
+            v = req_obj.get(k)
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                max_key = k
+                req_max = v
+                break
+
+        if fit_max and max_key is not None and req_max > remaining:
+            req_obj[max_key] = remaining
+            req_max = remaining
+            mutated = True
+
+        max_new = min(req_max, remaining) if req_max is not None else remaining
+
+        # Respect explicit per-request reasoning budget or opt-out
+        thinking = req_obj.get("thinking")
+        explicit = any(req_obj.get(k) is not None for k in ("reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget")) \
+            or (isinstance(thinking, dict) and thinking.get("budget_tokens") is not None) \
+            or str(req_obj.get("reasoning_effort") or "").lower() == "none"
+        if explicit:
+            return mutated
+
+        # Amperite answer_room reserve formula: max(512, cap // 4) capped at cap // 2
+        if answer_room == "auto":
+            reserve = 0 if max_new < 32 else min(max(512, max_new // 4), max_new // 2)
+        elif isinstance(answer_room, int) and answer_room > 0:
+            reserve = min(answer_room, max(0, max_new - 1))
+        else:
+            reserve = 0
+
+        wrap_cost = 16
+        if reserve > 0:
+            room = max_new - reserve
+            if room > wrap_cost:
+                room -= wrap_cost
+            budget = max(1, room)
+        else:
+            budget = max_new
+
+        if isinstance(cfg_rb, int) and not isinstance(cfg_rb, bool) and cfg_rb > 0:
+            budget = min(budget, cfg_rb)
+
+        req_obj["reasoning_budget_tokens"] = int(budget)
+        req_obj.setdefault(
+            "reasoning_budget_message",
+            str(m.get("reasoning_budget_message") or "I have enough information; answer now."),
+        )
+        self.logs.add(
+            "srv",
+            f"Dynamic reasoning budget: {budget} tok (cap={max_new}, prompt~={prompt_est}, answer_room={answer_room})",
+        )
+        return True
+
     def _resolve_llama_bin(self) -> Path:
         raw = self.cfg.get("llama_bin") or "llama.cpp/build-z7/bin/llama-server.exe"
         p = Path(raw)
@@ -892,11 +993,12 @@ class AmpereTurboService:
                 "--mmproj", str(m["mmproj_file"]),
                 "--image-max-tokens", str(m.get("image_max_tokens", 4096)),
             ]
-        if m.get("reasoning_budget"):
-            cmd += [
-                "--reasoning-budget", str(m["reasoning_budget"]),
-                "--reasoning-budget-message", "I have enough information; answer now.",
-            ]
+        rb = m.get("reasoning_budget", "auto")
+        rb_cli = -1 if rb in (None, "auto", "") else int(rb)
+        cmd += [
+            "--reasoning-budget", str(rb_cli),
+            "--reasoning-budget-message", str(m.get("reasoning_budget_message") or "I have enough information; answer now."),
+        ]
 
         if not hasattr(self, "_job_handle"):
             self._job_handle = _create_kill_on_close_job()
@@ -1556,8 +1658,14 @@ def make_handler(svc: AmpereTurboService):
                 try:
                     req_obj = json.loads(body.decode("utf-8"))
                     if isinstance(req_obj, dict):
+                        mutated = False
                         if req_obj.get("stream") and "stream_options" not in req_obj and "chat/completions" in parsed.path:
                             req_obj["stream_options"] = {"include_usage": True}
+                            mutated = True
+                        if "chat/completions" in parsed.path:
+                            if svc.apply_dynamic_reasoning_budget(req_obj):
+                                mutated = True
+                        if mutated:
                             body = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
                         rec = svc.monitor.begin(parsed.path, req_obj, svc.current_model_id)
                         svc.req_start(rec["id"], parsed.path, rec["model"], req_obj.get("max_tokens") or req_obj.get("max_completion_tokens"))
