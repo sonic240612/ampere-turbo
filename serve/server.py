@@ -993,6 +993,15 @@ class AmpereTurboService:
                 "--mmproj", str(m["mmproj_file"]),
                 "--image-max-tokens", str(m.get("image_max_tokens", 4096)),
             ]
+        lora_raw = m.get("lora_file")
+        lora_name = ""
+        if lora_raw:
+            lora_p = Path(lora_raw)
+            if not lora_p.is_absolute():
+                lora_p = ROOT / lora_p
+            if lora_p.exists():
+                cmd += ["--lora", str(lora_p)]
+                lora_name = f", lora={lora_p.name}"
         rb = m.get("reasoning_budget", "auto")
         rb_cli = -1 if rb in (None, "auto", "") else int(rb)
         cmd += [
@@ -1002,7 +1011,7 @@ class AmpereTurboService:
 
         if not hasattr(self, "_job_handle"):
             self._job_handle = _create_kill_on_close_job()
-        self.logs.add("srv", f"Starting llama-server for {model_id} (W4A{env['AMPERE_PREFILL_BITS']}, ctx={m.get('context')}, kv={m.get('kv')})")
+        self.logs.add("srv", f"Starting llama-server for {model_id} (W4A{env['AMPERE_PREFILL_BITS']}, ctx={m.get('context')}, kv={m.get('kv')}{lora_name})")
         proc = subprocess.Popen(
             cmd,
             cwd=str(ROOT),

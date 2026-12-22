@@ -5,6 +5,7 @@
 # Local model & projector weights
 /models/
 /mmproj/
+/lora/
 *.gguf
 *.basalt
 *.bin
