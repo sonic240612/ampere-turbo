@@ -86,13 +86,13 @@ All engine modifications live in `patches/` and apply cleanly on top of pinned `
 
 ### 1. Clone and Patch `llama.cpp`
 ```powershell
-git clone https://github.com/sonic240612/ampere-turbo.git
+git clone --recursive https://github.com/sonic240612/ampere-turbo.git
 cd ampere-turbo
 
-git clone https://github.com/ggml-org/llama.cpp
-cd llama.cpp
-git checkout e922afc6eaafefa3aafe1ef5a806643171b46841
+# If you already cloned without --recursive:
+# git submodule update --init
 
+cd llama.cpp
 git apply ..\patches\glimmer-turbo.patch
 git apply ..\patches\glimmer-w8-attn.patch
 git apply ..\patches\q4-us.patch
@@ -170,6 +170,8 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 ```text
 ampere-turbo/
+├── llama.cpp/                   # Git submodule pinned to ggml-org/llama.cpp @ e922afc
+├── .gitmodules                  # Submodule definition (ignore = dirty for local patches)
 ├── patches/
 │   ├── glimmer-turbo.patch      # Q4_U INT4 Tensor Core decode + DFlash-2 + smallops
 │   ├── glimmer-w8-attn.patch    # Optional W=8 long-context attention

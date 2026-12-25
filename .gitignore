@@ -1,5 +1,4 @@
-# Patched llama.cpp source & build tree (cloned and patched via versions.env + patches/)
-/llama.cpp/
+# Temporary llama.cpp scratch directory (llama.cpp itself is tracked as a git submodule)
 /llama.cpp.tmp/
 
 # Local model & projector weights

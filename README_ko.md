@@ -86,13 +86,13 @@
 
 ### 1. 저장소 클론 및 `llama.cpp` 패치 적용
 ```powershell
-git clone https://github.com/sonic240612/ampere-turbo.git
+git clone --recursive https://github.com/sonic240612/ampere-turbo.git
 cd ampere-turbo
 
-git clone https://github.com/ggml-org/llama.cpp
-cd llama.cpp
-git checkout e922afc6eaafefa3aafe1ef5a806643171b46841
+# --recursive 없이 클론했다면 먼저 서브모듈을 초기화하세요:
+# git submodule update --init
 
+cd llama.cpp
 git apply ..\patches\glimmer-turbo.patch
 git apply ..\patches\glimmer-w8-attn.patch
 git apply ..\patches\q4-us.patch
@@ -170,6 +170,8 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 ```text
 ampere-turbo/
+├── llama.cpp/                   # ggml-org/llama.cpp @ e922afc 고정 Git 서브모듈
+├── .gitmodules                  # 서브모듈 설정 (로컬 패치용 ignore = dirty)
 ├── patches/
 │   ├── glimmer-turbo.patch      # Q4_U INT4 Tensor Core 디코드 + DFlash-2 + smallops
 │   ├── glimmer-w8-attn.patch    # 선택적 W=8 장문 어텐션 패치

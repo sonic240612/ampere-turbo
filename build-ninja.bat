@@ -33,7 +33,7 @@ if not defined JOBS set "JOBS=12"
 set "BDIR=%ROOT%\llama.cpp\build-z7"
 
 if not exist "%ROOT%\llama.cpp\CMakeLists.txt" (
-  echo [ERROR] "%ROOT%\llama.cpp" not found. Clone llama.cpp at the pinned commit in versions.env and apply patches\*.patch first.
+  echo [ERROR] "%ROOT%\llama.cpp" not found. Run "git submodule update --init" and apply patches\*.patch first.
   exit /b 1
 )
 
