@@ -38,7 +38,7 @@
 
 - **디코드와 프리필 각각의 최고 경로 결합:** 디코드 구간(`ncol <= 32`)은 `glimmer-turbo`의 저지연 경로(`Q4_U`/`Q4_US` INT4 Tensor Core `mma.sync.aligned.m16n8k64`, L2 가중치 프리페치, DFlash-2 32노드 적응형 드래프트 트리, `smallops` 퓨전)를 그대로 유지하고, 프리필 구간(`ncol >= 64`)은 `Amperite`에서 이식한 공유 메모리 타일링 W4A4/W4A8 GEMM(`ampere_prefill_mul_mat`)으로 라우팅합니다.
 - **초장문 프리필 대폭 가속:** 기존 `Q4_US` 디코드 전용 빌드 대비 16K 프리필 **1.79배(`2,623.8 t/s`)**, 240K 프리필 **+38.1%(`1,203.9 t/s`)** 빨라졌으며 240K TTFT를 **76초 단축**했습니다. 정확도(NIAH 5/5, Vision OCR 4/4)도 그대로 유지됩니다.
-- **Basalt 스타일 웹 대시보드 & 프록시 내장 (`serve/`):** 외부 패키지 설치 없이 Python 표준 라이브러리만으로 동작하며, 모델 전환·로드/언로드, 실시간 Decode/Prefill 스파크라인, GPU/CPU 텔레메트리, OpenAI 호환 프록시, 요청·추론·툴콜 모니터(`/api-monitor`), 내장 채팅 드로어, Tailscale 원격 모드를 지원합니다.
+- **Basalt 스타일 웹 대시보드 & 프록시 내장 (`serve/`):** 외부 패키지 설치 없이 Python 표준 라이브러리만으로 동작하며, 모델 전환·로드/언로드, 실시간 Decode/Prefill 스파크라인, GPU/CPU 텔레메트리, OpenAI 호환 프록시, 요청·추론·툴콜 모니터(`/api-monitor`), 내장 채팅 드로어를 지원합니다.
 - **깔끔한 패치 레이어 구조:** 고정된 `llama.cpp` 커밋(`e922afc`) 위에 4개의 독립 패치로 구성되어 추적과 유지보수가 쉽습니다.
 
 ---
@@ -139,7 +139,6 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | --- | --- |
 | `run-dashboard.bat` | 대시보드(`127.0.0.1:8080`) 실행 + 기본 모델 자동 로드 + 브라우저 자동 오픈 |
 | `run-dashboard-lazy.bat` | 대시보드만 먼저 실행, 상단바에서 원하는 모델을 선택해 수동 로드 |
-| `run-dashboard-tailscale.bat` | `tailscale ip -4`로 Tailscale IP를 자동 감지해 원격 접속용으로 바인딩 |
 | `run.bat` | Python 대시보드 없이 `llama-server.exe` 직접 실행 |
 | `python serve\server.py --attach http://127.0.0.1:8081` | 이미 실행 중인 `llama-server`에 대시보드만 연결 |
 
@@ -186,7 +185,6 @@ ampere-turbo/
 ├── run.bat                      # llama-server 직접 실행 스크립트
 ├── run-dashboard.bat            # 대시보드 + 기본 모델 자동 로드 실행
 ├── run-dashboard-lazy.bat       # 대시보드 Lazy 로드 실행
-├── run-dashboard-tailscale.bat  # Tailscale 원격 대시보드 실행
 ├── LICENSE                      # MIT 라이선스
 ├── LICENSE.llama.cpp            # 업스트림 llama.cpp MIT 라이선스
 ├── THIRD_PARTY_LICENSES.md      # 서드파티 출처 및 라이선스 상세 내역

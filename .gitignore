@@ -25,9 +25,10 @@ build-*/
 *.pdb
 *.obj
 
-# Local ad-hoc benchmark harness scripts
+# Local ad-hoc scripts & launchers
 bench_ampere_turbo.py
 make_bench.py
+run-dashboard-tailscale.bat
 
 # Python & virtual environments
 __pycache__/

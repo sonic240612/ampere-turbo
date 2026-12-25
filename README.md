@@ -38,7 +38,7 @@
 
 - **Fastest of both worlds (Hybrid Decode + Prefill):** Keeps `glimmer-turbo`'s low-latency decode path (`ncol <= 32`) untouched—`Q4_U` / `Q4_US` INT4 Tensor Core kernels (`mma.sync.aligned.m16n8k64`), L2 weight prefetch, DFlash-2 32-node adaptive draft tree, and `smallops` fusion—while routing prompt prefill (`ncol >= 64`) through an `Amperite`-ported shared-memory tiled W4A4/W4A8 GEMM (`ampere_prefill_mul_mat`).
 - **Dramatic long-context prefill speedup:** Up to **1.79× faster 16K prefill** (`2,623.8 t/s`) and **+38.1% faster 240K prefill** (`1,203.9 t/s`, cutting 240K TTFT by **76 seconds**) vs. stock `Q4_US` decode-only builds—while preserving **5/5 NIAH** accuracy and **4/4 Vision OCR**.
-- **Built-in Basalt-style Web Dashboard & Proxy (`serve/`):** Pure Python standard-library server (no `pip install` required) with model switching, live Decode/Prefill sparklines, VRAM/GPU/CPU telemetry, OpenAI-compatible API proxy, full request/reasoning/tool-call inspector (`/api-monitor`), built-in chat drawer, and Tailscale remote mode.
+- **Built-in Basalt-style Web Dashboard & Proxy (`serve/`):** Pure Python standard-library server (no `pip install` required) with model switching, live Decode/Prefill sparklines, VRAM/GPU/CPU telemetry, OpenAI-compatible API proxy, full request/reasoning/tool-call inspector (`/api-monitor`), and built-in chat drawer.
 - **Clean patch-over-upstream architecture:** Ships as 4 small, auditable patches applied cleanly over pinned `llama.cpp` commit `e922afc`.
 
 ---
@@ -139,7 +139,6 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | --- | --- |
 | `run-dashboard.bat` | Starts dashboard (`127.0.0.1:8080`), auto-loads `default_model`, opens browser |
 | `run-dashboard-lazy.bat` | Starts dashboard only; load/switch models on demand from the top bar |
-| `run-dashboard-tailscale.bat` | Dynamically binds to your Tailscale IPv4 (`tailscale ip -4`) for remote access |
 | `run.bat` | Direct headless `llama-server.exe` launch without the Python dashboard |
 | `python serve\server.py --attach http://127.0.0.1:8081` | Attach dashboard UI to an already running `llama-server` |
 
@@ -186,7 +185,6 @@ ampere-turbo/
 ├── run.bat                      # Direct llama-server launcher
 ├── run-dashboard.bat            # Dashboard + auto-load launcher
 ├── run-dashboard-lazy.bat       # Dashboard lazy-load launcher
-├── run-dashboard-tailscale.bat  # Tailscale remote dashboard launcher
 ├── LICENSE                      # MIT License
 ├── LICENSE.llama.cpp            # Upstream llama.cpp MIT License
 ├── THIRD_PARTY_LICENSES.md      # Complete third-party attributions & licenses
