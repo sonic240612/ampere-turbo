@@ -1,6 +1,8 @@
---- a/ggml\src\ggml-cuda\u4-kernels.cuh
-+++ b/ggml\src\ggml-cuda\u4-kernels.cuh
-@@ -392,3 +392,150 @@
+diff --git a/ggml/src/ggml-cuda/u4-kernels.cuh b/ggml/src/ggml-cuda/u4-kernels.cuh
+index ac93228..d52a784 100644
+--- a/ggml/src/ggml-cuda/u4-kernels.cuh
++++ b/ggml/src/ggml-cuda/u4-kernels.cuh
+@@ -392,3 +392,150 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
          }
      }
  }
@@ -151,9 +153,11 @@
 +        }
 +    }
 +}
---- a/ggml\src\ggml-cuda\u4.cu
-+++ b/ggml\src\ggml-cuda\u4.cu
-@@ -170,8 +170,69 @@
+diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
+index a067a9f..d01778d 100644
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -170,8 +170,69 @@ size_t ggml_cuda_u4_act_size(const ggml_cuda_u4_plan & plan) {
      return (size_t) plan.nu*u4_groups(plan)*(ggml_cuda_u4_planes() == 3 ? sizeof(u4_act<3>) : sizeof(u4_act<4>));
  }
  

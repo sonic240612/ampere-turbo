@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import collections
 import ctypes
 import faulthandler
@@ -17,6 +18,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -49,6 +51,149 @@ mimetypes.add_type("font/woff2", ".woff2")
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("image/svg+xml", ".svg")
 mimetypes.add_type("application/javascript", ".js")
+
+VIDEO_MAX_LOCAL_BYTES = 256 * 1024 * 1024
+_DATA_URI_B64_RE = re.compile(r"^data:((?:image|video|audio)/[a-z0-9.+-]+);base64,(.+)$", re.IGNORECASE | re.DOTALL)
+
+
+def _detect_ffmpeg_dir(configured: str | None = None) -> str | None:
+    """Return directory containing both ffmpeg and ffprobe, or None."""
+    ext = ".exe" if os.name == "nt" else ""
+    candidates: list[Path] = []
+    for raw in (configured, os.environ.get("LLAMA_ARG_VIDEO_FFMPEG_DIR"), os.environ.get("VIDEO_FFMPEG_DIR")):
+        if raw:
+            candidates.append(Path(raw))
+    which_ffmpeg = shutil.which("ffmpeg")
+    if which_ffmpeg:
+        candidates.append(Path(which_ffmpeg).resolve().parent)
+    for cand in candidates:
+        try:
+            d = cand if cand.is_dir() else cand.parent
+            if (d / f"ffmpeg{ext}").is_file() and (d / f"ffprobe{ext}").is_file():
+                return str(d)
+        except OSError:
+            continue
+    return None
+
+
+def _fmt_bytes(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.2f} MiB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n} B"
+
+
+def _sanitize_for_monitor(obj, key: str | None = None):
+    """Replace huge base64 media payloads with compact placeholders for /api-monitor."""
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_monitor(v, k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_for_monitor(v, key) for v in obj]
+    if isinstance(obj, str):
+        m = _DATA_URI_B64_RE.match(obj)
+        if m:
+            mime, payload = m.group(1), m.group(2)
+            est = (len(payload) * 3) // 4
+            return f"<data:{mime};base64, ... {_fmt_bytes(est)}>"
+        if key in ("url", "data") and len(obj) > 4096 and not obj.startswith(("http://", "https://", "file://")):
+            est = (len(obj) * 3) // 4
+            return f"<base64 payload ... {_fmt_bytes(est)}>"
+    return obj
+
+
+def _inline_local_video_url(url: str, is_loopback: bool) -> str:
+    """Convert a local filesystem video path to a data: URL for loopback clients."""
+    if not url or url.startswith(("http://", "https://", "data:", "file://")):
+        return url
+    # Looks like a filesystem path (absolute, relative with slash/backslash, or Windows drive)
+    looks_like_path = (
+        os.path.isabs(url)
+        or "/" in url
+        or "\\" in url
+        or (len(url) >= 2 and url[1] == ":")
+        or os.path.splitext(url)[1].lower() in (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv", ".wmv", ".ogv", ".mpg", ".mpeg")
+    )
+    if not looks_like_path:
+        return url
+    if not is_loopback:
+        raise ValueError("Local video file paths are only allowed from loopback clients; use a data: or http(s): URL.")
+    p = Path(os.path.expanduser(url))
+    if not p.exists() or not p.is_file():
+        raise ValueError(f"Video file not found: {url}")
+    size = p.stat().st_size
+    if size > VIDEO_MAX_LOCAL_BYTES:
+        raise ValueError(f"Video file exceeds {_fmt_bytes(VIDEO_MAX_LOCAL_BYTES)} limit: {_fmt_bytes(size)}")
+    mime, _ = mimetypes.guess_type(str(p))
+    if not mime or not mime.startswith("video/"):
+        mime = "video/mp4"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _normalize_video_content_list(content: list, is_loopback: bool) -> bool:
+    """Normalize Responses/Anthropic/local-path video parts into OpenAI video_url parts."""
+    mutated = False
+    for i, part in enumerate(content):
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype == "video_url":
+            vu = part.get("video_url")
+            if isinstance(vu, str):
+                url = _inline_local_video_url(vu, is_loopback)
+                content[i] = {"type": "video_url", "video_url": {"url": url}}
+                mutated = True
+            elif isinstance(vu, dict) and isinstance(vu.get("url"), str):
+                url = _inline_local_video_url(vu["url"], is_loopback)
+                if url != vu["url"]:
+                    vu["url"] = url
+                    mutated = True
+        elif ptype == "input_video":
+            iv = part.get("input_video")
+            if isinstance(part.get("video_url"), str) and not isinstance(iv, dict):
+                url = _inline_local_video_url(part["video_url"], is_loopback)
+                content[i] = {"type": "video_url", "video_url": {"url": url}}
+                mutated = True
+            elif isinstance(iv, dict):
+                raw_url = iv.get("url") or iv.get("data")
+                if isinstance(raw_url, str):
+                    url = _inline_local_video_url(raw_url, is_loopback)
+                    content[i] = {"type": "video_url", "video_url": {"url": url}}
+                    mutated = True
+        elif ptype == "video":
+            src = part.get("source")
+            if isinstance(src, dict):
+                stype = src.get("type")
+                if stype == "base64" and isinstance(src.get("data"), str):
+                    media_type = str(src.get("media_type") or "video/mp4")
+                    content[i] = {
+                        "type": "video_url",
+                        "video_url": {"url": f"data:{media_type};base64,{src['data']}"},
+                    }
+                    mutated = True
+                elif stype == "url" and isinstance(src.get("url"), str):
+                    url = _inline_local_video_url(src["url"], is_loopback)
+                    content[i] = {"type": "video_url", "video_url": {"url": url}}
+                    mutated = True
+    return mutated
+
+
+def _normalize_video_requests(req_obj: dict, is_loopback: bool) -> bool:
+    """Walk messages/input arrays and normalize video parts for llama-server."""
+    mutated = False
+    for key in ("messages", "input"):
+        items = req_obj.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, list):
+                if _normalize_video_content_list(content, is_loopback):
+                    mutated = True
+    return mutated
 
 
 # ---------------------------------------------------------------------------
@@ -371,7 +516,7 @@ class RequestMonitor:
 
     def begin(self, path: str, req_obj: dict, model: str) -> dict:
         try:
-            raw = json.dumps(req_obj, ensure_ascii=False, indent=2)
+            raw = json.dumps(_sanitize_for_monitor(req_obj), ensure_ascii=False, indent=2)
         except Exception:
             raw = str(req_obj)
         text, cut = _truncate(raw)
@@ -806,10 +951,24 @@ class AmpereTurboService:
             return self.attach_url
         return f"{_SCHEME}://{self.backend_host}:{self.backend_port}"
 
+    def _ffmpeg_dir_for(self, m: dict) -> str | None:
+        return _detect_ffmpeg_dir(m.get("video_ffmpeg_dir") or self.cfg.get("video_ffmpeg_dir"))
+
+    def _has_video(self, m: dict, has_vis: bool) -> bool:
+        if not has_vis or not bool(m.get("video", True)):
+            return False
+        mid = m.get("id")
+        if mid and mid == self.current_model_id and self.props_cache:
+            mods = self.props_cache.get("modalities")
+            if isinstance(mods, dict) and isinstance(mods.get("video"), bool):
+                return mods["video"]
+        return bool(self._ffmpeg_dir_for(m))
+
     @staticmethod
-    def _estimate_prompt_tokens(req_obj: dict, image_max_tokens: int = 4096) -> int:
+    def _estimate_prompt_tokens(req_obj: dict, image_max_tokens: int = 4096, video_max_tokens: int = 8192) -> int:
         chars = 0
         images = 0
+        videos = 0
         for msg in req_obj.get("messages") or []:
             if not isinstance(msg, dict):
                 continue
@@ -823,6 +982,8 @@ class AmpereTurboService:
                     ptype = part.get("type")
                     if ptype in ("image_url", "input_image", "image"):
                         images += 1
+                    elif ptype in ("video_url", "input_video", "video"):
+                        videos += 1
                     else:
                         txt = part.get("text")
                         if isinstance(txt, str):
@@ -837,18 +998,19 @@ class AmpereTurboService:
                 chars += len(json.dumps(req_obj["tools"], ensure_ascii=False))
             except Exception:
                 pass
-        return max(16, (chars // 3) + images * image_max_tokens + 64)
+        return max(16, (chars // 3) + images * image_max_tokens + videos * video_max_tokens + 64)
 
     def apply_dynamic_reasoning_budget(self, req_obj: dict) -> bool:
         """Amperite-style dynamic reasoning budget (answer_room='auto', fit_max_tokens) up to full context."""
         m = self.model_map.get(self.current_model_id) or {}
         ctx_limit = int(m.get("context", 262144))
         img_toks = int(m.get("image_max_tokens", 4096))
+        vid_toks = int(m.get("video_max_tokens", 8192))
         answer_room = m.get("answer_room", "auto")
         fit_max = bool(m.get("fit_max_tokens", True))
         cfg_rb = m.get("reasoning_budget", "auto")
 
-        prompt_est = self._estimate_prompt_tokens(req_obj, img_toks)
+        prompt_est = self._estimate_prompt_tokens(req_obj, img_toks, vid_toks)
         remaining = max(64, ctx_limit - prompt_est)
         mutated = False
 
@@ -981,6 +1143,10 @@ class AmpereTurboService:
             "--host", self.backend_host,
             "--port", str(self.backend_port),
         ]
+        if m.get("min_p") is not None:
+            cmd += ["--min-p", str(m["min_p"])]
+        if m.get("presence_penalty") is not None:
+            cmd += ["--presence-penalty", str(m["presence_penalty"])]
         if m.get("draft_file") and Path(m["draft_file"]).exists():
             cmd += [
                 "--model-draft", str(m["draft_file"]),
@@ -988,11 +1154,25 @@ class AmpereTurboService:
                 "--spec-type", "draft-dflash",
                 "--spec-draft-n-max", "15",
             ]
+        video_flag = "off"
         if m.get("mmproj_file") and Path(m["mmproj_file"]).exists():
             cmd += [
                 "--mmproj", str(m["mmproj_file"]),
                 "--image-max-tokens", str(m.get("image_max_tokens", 4096)),
             ]
+            if m.get("video", True):
+                cmd += ["--video-fps", str(m.get("video_fps", 2.0))]
+                if m.get("video_timestamp_interval") is not None:
+                    cmd += ["--video-timestamp-interval", str(m["video_timestamp_interval"])]
+                ffdir = self._ffmpeg_dir_for(m)
+                if ffdir:
+                    cmd += ["--video-ffmpeg-dir", ffdir]
+                    video_flag = "on"
+            media_path = m.get("media_path") or self.cfg.get("media_path")
+            if media_path:
+                cmd += ["--media-path", str(media_path)]
+            if m.get("media_allow_private_urls") or self.cfg.get("media_allow_private_urls"):
+                cmd += ["--media-allow-private-urls"]
         lora_raw = m.get("lora_file")
         lora_name = ""
         if lora_raw:
@@ -1011,7 +1191,7 @@ class AmpereTurboService:
 
         if not hasattr(self, "_job_handle"):
             self._job_handle = _create_kill_on_close_job()
-        self.logs.add("srv", f"Starting llama-server for {model_id} (W4A{env['AMPERE_PREFILL_BITS']}, ctx={m.get('context')}, kv={m.get('kv')}{lora_name})")
+        self.logs.add("srv", f"Starting llama-server for {model_id} (W4A{env['AMPERE_PREFILL_BITS']}, ctx={m.get('context')}, kv={m.get('kv')}, video={video_flag}{lora_name})")
         proc = subprocess.Popen(
             cmd,
             cwd=str(ROOT),
@@ -1273,6 +1453,8 @@ class AmpereTurboService:
                 p = Path(m["model_file"])
                 sz = p.stat().st_size if p.exists() else 0
                 has_vis = bool(m.get("mmproj_file") and Path(m["mmproj_file"]).exists())
+                has_vid = self._has_video(m, has_vis)
+                input_modalities = ["text"] + (["image"] if has_vis else []) + (["video"] if has_vid else [])
                 out.append({
                     "id": mid,
                     "object": "model",
@@ -1282,7 +1464,9 @@ class AmpereTurboService:
                     "asleep": self.asleep if mid == self.current_model_id else False,
                     "context_length": int(m.get("context", 262144)),
                     "n_ctx": int(m.get("context", 262144)),
-                    "modalities": {"vision": has_vis, "video": False},
+                    "modalities": {"vision": has_vis, "video": has_vid},
+                    "architecture": {"input_modalities": input_modalities},
+                    "basalt": {"vision": has_vis, "video": has_vid},
                     "size_bytes": sz,
                     "gpus": 1,
                 })
@@ -1588,7 +1772,7 @@ def make_handler(svc: AmpereTurboService):
             })
             props["total_slots"] = 1
             props["model_alias"] = svc.current_model_id
-            props["modalities"] = {"vision": has_vis, "video": False}
+            props["modalities"] = {"vision": has_vis, "video": svc._has_video(cur, has_vis)}
             props["models_autoload"] = True
             props["is_sleeping"] = not svc.backend_ready
             props["build_info"] = f"ampere-turbo {ENGINE_VERSION}"
@@ -1668,6 +1852,13 @@ def make_handler(svc: AmpereTurboService):
                     req_obj = json.loads(body.decode("utf-8"))
                     if isinstance(req_obj, dict):
                         mutated = False
+                        client_ip = self.client_address[0] if self.client_address else ""
+                        is_loopback = client_ip in ("127.0.0.1", "::1", "localhost")
+                        try:
+                            if _normalize_video_requests(req_obj, is_loopback):
+                                mutated = True
+                        except ValueError as ve:
+                            return self._json(400, {"error": {"message": str(ve)}})
                         if req_obj.get("stream") and "stream_options" not in req_obj and "chat/completions" in parsed.path:
                             req_obj["stream_options"] = {"include_usage": True}
                             mutated = True

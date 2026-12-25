@@ -43,8 +43,14 @@ if /i "%MODEL%"=="int4" (
   set "DRAFT_FILE=%MODELS%\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
   if not defined MMPROJ set "MMPROJ=%MMPROJ_DIR%\mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
   set "ALIAS=muse-glimmer-1.5-ampere-turbo-ud"
+) else if /i "%MODEL%"=="iq3_xxs" (
+  set "MODEL_FILE=%MODELS%\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"
+  set "DRAFT_FILE=%MODELS%\dflash-Muse-Glimmer-1.5-30B-GSQ-Q4_K.gguf"
+  if not defined MMPROJ set "MMPROJ=%MMPROJ_DIR%\mmproj-Muse-Glimmer-1.5-30B-GSQ-Q8_0.gguf"
+  if not defined LORA set "LORA=%ROOT%\lora\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-OpenUncensored-LoRA.gguf"
+  set "ALIAS=muse-glimmer-1.5-ampere-turbo-iq3-xxs"
 ) else (
-  echo ERROR: Unknown MODEL "%MODEL%". Use MODEL=ud or MODEL=int4.
+  echo ERROR: Unknown MODEL "%MODEL%". Use MODEL=ud, MODEL=int4, or MODEL=iq3_xxs.
   exit /b 1
 )
 
@@ -69,9 +75,12 @@ if not defined AMPERE_PREFILL_MIN_N set "AMPERE_PREFILL_MIN_N=64"
 if not defined LLAMA_ARG_BATCH set "LLAMA_ARG_BATCH=2048"
 if not defined LLAMA_ARG_UBATCH set "LLAMA_ARG_UBATCH=1024"
 if not defined IMAGE_MAX_TOKENS set "IMAGE_MAX_TOKENS=4096"
+if not defined VIDEO_FPS set "VIDEO_FPS=2.0"
 
 set "MMPROJ_ARG="
-if defined MMPROJ if exist "%MMPROJ%" set MMPROJ_ARG=--mmproj "%MMPROJ%" --image-max-tokens %IMAGE_MAX_TOKENS%
+if defined MMPROJ if exist "%MMPROJ%" set MMPROJ_ARG=--mmproj "%MMPROJ%" --image-max-tokens %IMAGE_MAX_TOKENS% --video-fps %VIDEO_FPS%
+if defined MMPROJ if exist "%MMPROJ%" if defined VIDEO_FFMPEG_DIR set MMPROJ_ARG=%MMPROJ_ARG% --video-ffmpeg-dir "%VIDEO_FFMPEG_DIR%"
+if defined MMPROJ if exist "%MMPROJ%" if defined MEDIA_PATH set MMPROJ_ARG=%MMPROJ_ARG% --media-path "%MEDIA_PATH%"
 
 set "LORA_ARG="
 if defined LORA if exist "%LORA%" set LORA_ARG=--lora "%LORA%"

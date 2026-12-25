@@ -1,5 +1,5 @@
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index 592758d21..4e36999f0 100644
+index 592758d..4e36999 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -109,6 +109,8 @@ add_library(${TARGET}
@@ -11,35 +11,11 @@ index 592758d21..4e36999f0 100644
      speculative.cpp
      speculative.h
      subproc.cpp
-diff --git a/common/chat.cpp b/common/chat.cpp
-index 6420652ef..c9b244132 100644
---- a/common/chat.cpp
-+++ b/common/chat.cpp
-@@ -1492,16 +1492,10 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const
-         return common_chat_params_init_gpt_oss;
-     }
- 
--    // Muse Spark shares the Muse recipient protocol and adds a commentary recipient.
--    if (src.find("to=commentary") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
--        LOG_DBG("Using specialized template: Muse Spark\n");
--        return common_chat_params_init_muse_spark;
--    }
--
--    // Muse Glimmer format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
-+    // Muse Glimmer and Muse Spark format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
-     if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
--        LOG_DBG("Using specialized template: Muse Glimmer\n");
--        return common_chat_params_init_muse_glimmer;
-+        LOG_DBG("Using specialized template: Muse\n");
-+        return common_chat_params_init_muse;
-     }
- 
-     // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
 diff --git a/common/common.cpp b/common/common.cpp
-index 7fd7cb119..7e4782908 100644
+index dd0685d..1c77bb5 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2140,6 +2140,14 @@ void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, lla
+@@ -2196,6 +2196,14 @@ void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, lla
      }
  }
  
@@ -54,7 +30,7 @@ index 7fd7cb119..7e4782908 100644
  void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora) {
      std::vector<llama_adapter_lora *> loras;
      std::vector<float> scales;
-@@ -2809,6 +2817,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
+@@ -2887,6 +2895,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
          if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
              GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
          }
@@ -65,10 +41,10 @@ index 7fd7cb119..7e4782908 100644
  
      return res;
 diff --git a/common/common.h b/common/common.h
-index 57c1e6f95..e221eaaa1 100644
+index 92a4d1f..87b94f1 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -1140,6 +1140,9 @@ struct common_memory {
+@@ -1149,6 +1149,9 @@ struct common_memory {
      void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
      void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
      void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
@@ -78,272 +54,16 @@ index 57c1e6f95..e221eaaa1 100644
  };
  
  //
-@@ -1160,6 +1163,7 @@ struct common_batch {
+@@ -1174,6 +1177,7 @@ struct common_batch {
          int32_t      span = 0; // see llama_batch_ext_set_pool_span()
          int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
          int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
 +        int32_t      tree_parent = -1; // batch index of the parent in tokens, see llama_batch_ext_set_tree_parent()
          int32_t      embd_row = -1; // see add_embd_row(), -1 if none
          int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
-     };
-diff --git a/common/parsers/muse-spark.cpp b/common/parsers/muse-spark.cpp
-deleted file mode 100644
-index 74a393f4e..000000000
---- a/common/parsers/muse-spark.cpp
-+++ /dev/null
-@@ -1,155 +0,0 @@
--#include "parsers.h"
--
--// An assistant turn is rendered as one or more messages, each
--// "<|start|>assistant to=<recipient><|message|>{content}{END}" where END is
--// <|eom|> (more messages follow) or <|eot|> (end of turn):
--//   - chain-of-thought:  to=self, terminated by <|eom|>
--//   - user facing aside: to=commentary, terminated by <|eom|>
--//   - final answer:      to=user, terminated by <|eot|>
--// A commentary message carries content the user sees while the assistant keeps
--// working, typically before or between tool calls.
--// The generation prompt is just "<|start|>assistant"; the model emits its own
--// " to=...<|message|>".
--common_chat_params common_chat_params_init_muse_spark(const common_chat_template &          tmpl,
--                                                               const autoparser::generation_params & inputs) {
--    common_chat_params data;
--
--    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
--    data.generation_prompt = "<|start|>assistant";
--    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
--    data.supports_thinking = true;
--
--    data.preserved_tokens = {
--        "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
--        // ATEM tool-call markup emitted on " to=<tool>" turns.
--        "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>",
--        "</atem:invoke>", "</atem:function_calls>",
--    };
--
--    data.message_delimiters = {
--        { COMMON_CHAT_ROLE_ASSISTANT, "<|start|>assistant" },
--        { COMMON_CHAT_ROLE_USER,      "<|start|>user"      },
--        { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
--        { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
--    };
--
--    if (inputs.has_continuation()) {
--        const auto & msg = inputs.continue_msg;
--
--        data.generation_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
--        if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
--            data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
--        }
--
--        data.prompt.append(data.generation_prompt);
--    }
--
--    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
--
--    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
--    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
--    // Constrained grammar whenever tools are offered or a response format is requested.
--    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
--
--    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
--        auto start = p.rule("start", p.literal("<|start|>assistant"));
--
--        if (!extract_reasoning && !include_grammar) {
--            return start + p.content(p.rest());
--        }
--
--        if (extract_reasoning) {
--            p.rule("analysis", p.literal(" to=self<|message|>") + p.reasoning(p.until("<|eom|>")) + p.literal("<|eom|>"));
--        } else {
--            p.rule("analysis", p.literal(" to=self<|message|>") + p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
--        }
--        auto analysis = p.ref("analysis");
--
--        // Commentary is user facing content emitted mid turn, so it reads as
--        // content and always ends on <|eom|>.
--        auto preamble = p.rule("preamble", p.literal(" to=commentary<|message|>") +
--                                               p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
--
--        auto aside = p.rule("aside", analysis | preamble);
--
--        auto recipient  = p.optional(p.literal(" to=user"));
--        auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
--                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
--
--        if (has_response_format) {
--            auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
--            auto response_format = p.rule("response-format",
--                recipient + p.literal("<|message|>") +
--                ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
--
--            return p.zero_or_more(start + analysis) + start + response_format;
--        }
--
--        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
--            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
--                                          p.tool_arg_close(p.literal("</atem:parameter>")));
--
--            auto tool_choice = p.choice();
--            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
--                const auto &      function = tool.at("function");
--                const std::string name     = function.at("name");
--
--                std::vector<common_peg_parser> arg_rules;
--                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
--                    auto value_parser = p.eps();
--                    if (prop.schema->may_be_string()) {
--                        value_parser = string_value;
--                    } else {
--                        value_parser = p.tool_arg_json_value(
--                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
--                            + p.tool_arg_close(p.literal("</atem:parameter>"));
--                    }
--
--                    arg_rules.push_back(p.tool_arg(
--                        p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.literal(prop.name)) + p.literal("\">")) +
--                        value_parser));
--                });
--
--                auto args = p.eps();
--                if (!arg_rules.empty()) {
--                    args = p.zero_or_more(p.choice(arg_rules) + p.space());
--                }
--
--                auto tool_parser = p.tool(
--                    p.tool_open(p.literal(" to=") + p.until("<|message|>") +
--                                p.literal("<|message|><atem:function_calls>") + p.space() +
--                                p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
--                    << p.tool_args(args)
--                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
--
--                tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
--            });
--
--            auto tool_calls = inputs.parallel_tool_calls
--                ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.literal("<|eom|>") + start + tool_choice))
--                : p.trigger_rule("tool-call", tool_choice);
--
--
--            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
--                return p.zero_or_more(start + aside) + start + tool_calls;
--            }
--            auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
--            return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + trailing_calls));
--        }
--
--        return p.zero_or_more(start + aside) + start + final_msg;
--    });
--
--    if (include_grammar) {
--        data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
--        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
--            data.parser.build_grammar(builder, data.grammar_lazy);
--        });
--        data.grammar_triggers = {
--            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,
--              "<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)" },
--        };
--    }
--
--    return data;
--}
-diff --git a/common/parsers/muse-glimmer.cpp b/common/parsers/muse.cpp
-similarity index 85%
-rename from common/parsers/muse-glimmer.cpp
-rename to common/parsers/muse.cpp
-index a1ee40f49..37f496a6c 100644
---- a/common/parsers/muse-glimmer.cpp
-+++ b/common/parsers/muse.cpp
-@@ -1,14 +1,13 @@
- #include "parsers.h"
- 
--// An assistant turn is rendered as one or more messages, each
--// "<|start|>assistant to=<recipient><|message|>{content}{END}" where END is
--// <|eom|> (more messages follow) or <|eot|> (end of turn):
--//   - chain-of-thought: to=self, terminated by <|eom|>
--//   - final answer:     to=user, terminated by <|eot|>
--// The generation prompt is just "<|start|>assistant"; the model emits its own
--// " to=...<|message|>".
--common_chat_params common_chat_params_init_muse_glimmer(const common_chat_template &          tmpl,
--                                                               const autoparser::generation_params & inputs) {
-+// Muse Glimmer and Muse Spark parser.
-+// The assistant turn is a list of messages:
-+//   <|start|>assistant to=self<|message|>REASONING<|eom|>
-+//   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
-+//   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
-+//   <|start|>assistant to=user<|message|>CONTENT<|eom|>
-+common_chat_params common_chat_params_init_muse(const common_chat_template &          tmpl,
-+                                                const autoparser::generation_params & inputs) {
-     common_chat_params data;
- 
-     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
-@@ -65,6 +64,10 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
-         }
-         auto analysis = p.ref("analysis");
- 
-+        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
-+
-+        auto aside = p.rule("aside", analysis | preamble);
-+
-         auto recipient  = p.optional(p.literal(" to=user"));
-         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
- 
-@@ -120,18 +123,20 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
-             auto tool_calls = p.rule("tool-calls", tool_choice + more);
- 
-             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
--                return p.zero_or_more(start + analysis) + tool_calls;
-+                // Limit to a single analysis channel before a tool call.
-+                return p.optional(start + analysis) + tool_calls;
-             }
-+
-             auto trailing_calls = p.optional(eom + tool_calls);
--            return p.zero_or_more(start + analysis) + (tool_calls | (start + final_msg + trailing_calls));
-+            return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
-         }
- 
--        return p.zero_or_more(start + analysis) + start + final_msg;
-+        return p.zero_or_more(start + aside) + start + final_msg;
-     });
- 
-     if (include_grammar) {
-         // Every message starts with a recipient header, so the grammar is not lazy.
--        // The model cannot generate a recipient that is not self, user, or a tool.
-+        // The model cannot generate a recipient that is not self, commentary, user, or a tool.
-         data.grammar_lazy = false;
-         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-             data.parser.build_grammar(builder);
-diff --git a/common/parsers/parsers.h b/common/parsers/parsers.h
-index 4c620b418..b71e2379a 100644
---- a/common/parsers/parsers.h
-+++ b/common/parsers/parsers.h
-@@ -80,9 +80,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
- 
- common_chat_params common_chat_params_init_ministral_3(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
- 
--common_chat_params common_chat_params_init_muse_glimmer(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
--
--common_chat_params common_chat_params_init_muse_spark(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
-+common_chat_params common_chat_params_init_muse(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
- 
- common_chat_params common_chat_params_init_olala(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
- 
-diff --git a/common/parsers/sources.cmake b/common/parsers/sources.cmake
-index 9a7b66eae..85631b0f4 100644
---- a/common/parsers/sources.cmake
-+++ b/common/parsers/sources.cmake
-@@ -21,8 +21,7 @@ set(LLAMA_CHAT_PARSERS_SOURCES
-     ${CMAKE_CURRENT_LIST_DIR}/minicpm5.cpp
-     ${CMAKE_CURRENT_LIST_DIR}/minimax-m3.cpp
-     ${CMAKE_CURRENT_LIST_DIR}/ministral3.cpp
--    ${CMAKE_CURRENT_LIST_DIR}/muse-glimmer.cpp
--    ${CMAKE_CURRENT_LIST_DIR}/muse-spark.cpp
-+    ${CMAKE_CURRENT_LIST_DIR}/muse.cpp
-     ${CMAKE_CURRENT_LIST_DIR}/olala.cpp
-     ${CMAKE_CURRENT_LIST_DIR}/qwen3-coder.cpp
-     ${CMAKE_CURRENT_LIST_DIR}/translate-gemma.cpp
+         const embd_source * source = nullptr;
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd984..7ce4da2e6 100644
+index 078bfd9..7ce4da2 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -1,3 +1,5 @@
@@ -668,7 +388,7 @@ index 078bfd984..7ce4da2e6 100644
  
      return result;
 diff --git a/common/sampling.h b/common/sampling.h
-index f19bd27c4..7edeec6d3 100644
+index f19bd27..7edeec6 100644
 --- a/common/sampling.h
 +++ b/common/sampling.h
 @@ -3,6 +3,7 @@
@@ -697,7 +417,7 @@ index f19bd27c4..7edeec6d3 100644
  
 diff --git a/common/spec-tree-model.inc b/common/spec-tree-model.inc
 new file mode 100644
-index 000000000..b974195ef
+index 0000000..b974195
 --- /dev/null
 +++ b/common/spec-tree-model.inc
 @@ -0,0 +1,119 @@
@@ -822,7 +542,7 @@ index 000000000..b974195ef
 +-0.111323f, 0.681978f, 0.00235686f,
 diff --git a/common/spec-tree.cpp b/common/spec-tree.cpp
 new file mode 100644
-index 000000000..30237cffc
+index 0000000..30237cf
 --- /dev/null
 +++ b/common/spec-tree.cpp
 @@ -0,0 +1,472 @@
@@ -1300,7 +1020,7 @@ index 000000000..30237cffc
 +}
 diff --git a/common/spec-tree.h b/common/spec-tree.h
 new file mode 100644
-index 000000000..f83fc197b
+index 0000000..f83fc19
 --- /dev/null
 +++ b/common/spec-tree.h
 @@ -0,0 +1,94 @@
@@ -1399,7 +1119,7 @@ index 000000000..f83fc197b
 +    std::vector<float> model;
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 79ca8d56b..c4b63ad47 100644
+index c91ab11..f11375a 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1,3 +1,4 @@
@@ -1407,7 +1127,7 @@ index 79ca8d56b..c4b63ad47 100644
  #include "speculative.h"
  
  #include "common.h"
-@@ -1692,12 +1693,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1696,12 +1697,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
      std::vector<std::mt19937> dflash2_rng;
      std::vector<int64_t>      dflash2_seed;
  
@@ -1425,7 +1145,7 @@ index 79ca8d56b..c4b63ad47 100644
  
          // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
          init({
-@@ -1768,11 +1774,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1772,11 +1778,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
  
              auto & result = *dp.result;
  
@@ -1446,7 +1166,7 @@ index 79ca8d56b..c4b63ad47 100644
  
              // greedy keeps temperature 1, sampling uses the target's
              const float temp = sample ? dp.temp : 1.0f;
-@@ -1783,6 +1797,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1787,6 +1801,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                  dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
              }
  
@@ -1458,7 +1178,7 @@ index 79ca8d56b..c4b63ad47 100644
              std::vector<float>   probs;
              std::vector<int32_t> sorted_idx;
  
-@@ -1844,6 +1863,41 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1848,6 +1867,41 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              }
          }
      }
@@ -1500,7 +1220,7 @@ index 79ca8d56b..c4b63ad47 100644
  };
  
  // LiliCorr: walks the lattice of the scorer over the top-k candidates of the block, which reads the
-@@ -3364,7 +3418,7 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
+@@ -3375,7 +3429,7 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
  
  common_speculative_output_limits common_speculative_get_output_limits(
          int32_t n_batch, int32_t n_parallel, int32_t n_draft) {
@@ -1509,7 +1229,7 @@ index 79ca8d56b..c4b63ad47 100644
      const int64_t total   = (int64_t) n_parallel * per_seq;
  
      return {
-@@ -3664,7 +3718,7 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3675,7 +3729,7 @@ void common_speculative_draft(common_speculative * spec) {
              if (dp.drafting && !result.empty()) {
                  dp.drafting = false;
  
@@ -1519,7 +1239,7 @@ index 79ca8d56b..c4b63ad47 100644
                          SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
                          result.resize(dp.n_max);
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f35..b40c17193 100644
+index 949114f..b40c171 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -2,6 +2,7 @@
@@ -1544,7 +1264,7 @@ index 949114f35..b40c17193 100644
  common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 diff --git a/ggml/include/ggml-lprof.h b/ggml/include/ggml-lprof.h
 new file mode 100644
-index 000000000..26542de90
+index 0000000..26542de
 --- /dev/null
 +++ b/ggml/include/ggml-lprof.h
 @@ -0,0 +1,37 @@
@@ -1586,7 +1306,7 @@ index 000000000..26542de90
 +};
 +#endif
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
-index fd97b3a87..c0d80ce90 100644
+index fd97b3a..c0d80ce 100644
 --- a/ggml/include/ggml-rpc.h
 +++ b/ggml/include/ggml-rpc.h
 @@ -8,10 +8,10 @@ extern "C" {
@@ -1603,7 +1323,7 @@ index fd97b3a87..c0d80ce90 100644
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 9a824d401..cd9c13dce 100644
+index 9a824d4..cd9c13d 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -260,6 +260,9 @@ extern "C" {
@@ -1685,7 +1405,7 @@ index 9a824d401..cd9c13dce 100644
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
 diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
-index 20de5a864..74e56d100 100644
+index 522a5ab..b8e058a 100644
 --- a/ggml/src/CMakeLists.txt
 +++ b/ggml/src/CMakeLists.txt
 @@ -197,6 +197,7 @@ add_library(ggml-base
@@ -1697,7 +1417,7 @@ index 20de5a864..74e56d100 100644
              ggml-quants.c
              ggml-quants.h
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 019f4141c..2321ebc42 100644
+index 2e7e0ed..30b2736 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -8,6 +8,7 @@
@@ -1789,7 +1509,7 @@ index 019f4141c..2321ebc42 100644
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index dc1a34978..4d440882f 100644
+index a645f2b..8a19eb9 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -2288,6 +2288,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
@@ -1822,7 +1542,7 @@ index dc1a34978..4d440882f 100644
                  n_tasks = n_threads;
              } break;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index eccb836ab..a92014d64 100644
+index f188691..6fa1dfc 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -9,6 +9,7 @@
@@ -1833,7 +1553,7 @@ index eccb836ab..a92014d64 100644
  #include <cfloat>
  #include <cmath>
  
-@@ -12943,6 +12944,114 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
+@@ -12972,6 +12973,114 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
      }
  }
  
@@ -1949,7 +1669,7 @@ index eccb836ab..a92014d64 100644
  
  void ggml_compute_forward_lightning_indexer(
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index 22017df70..cd38daf08 100644
+index 22017df..cd38daf 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
 @@ -105,6 +105,9 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
@@ -1964,7 +1684,7 @@ index 22017df70..cd38daf08 100644
  void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/bf16.cu b/ggml/src/ggml-cuda/bf16.cu
 new file mode 100644
-index 000000000..3cccba4d8
+index 0000000..3cccba4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/bf16.cu
 @@ -0,0 +1,28 @@
@@ -1998,7 +1718,7 @@ index 000000000..3cccba4d8
 +}
 diff --git a/ggml/src/ggml-cuda/bf16.cuh b/ggml/src/ggml-cuda/bf16.cuh
 new file mode 100644
-index 000000000..5e33071a0
+index 0000000..5e33071
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/bf16.cuh
 @@ -0,0 +1,109 @@
@@ -2112,10 +1832,10 @@ index 000000000..5e33071a0
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 5d581c081..cff80090b 100644
+index 6afca20..4b0e184 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
-@@ -112,8 +112,13 @@ struct ggml_cuda_pool_alloc {
+@@ -114,8 +114,13 @@ struct ggml_cuda_pool_alloc {
      }
  
      ~ggml_cuda_pool_alloc() {
@@ -2129,7 +1849,7 @@ index 5d581c081..cff80090b 100644
          }
      }
  
-@@ -298,4 +303,10 @@ struct ggml_backend_cuda_context {
+@@ -300,4 +305,10 @@ struct ggml_backend_cuda_context {
      ggml_cuda_pool & pool() {
          return pool(device);
      }
@@ -2142,7 +1862,7 @@ index 5d581c081..cff80090b 100644
  };
 diff --git a/ggml/src/ggml-cuda/dflash2-attn.cu b/ggml/src/ggml-cuda/dflash2-attn.cu
 new file mode 100644
-index 000000000..6d3c04aa2
+index 0000000..6d3c04a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/dflash2-attn.cu
 @@ -0,0 +1,338 @@
@@ -2486,7 +2206,7 @@ index 000000000..6d3c04aa2
 +}
 diff --git a/ggml/src/ggml-cuda/dflash2-fuse.cu b/ggml/src/ggml-cuda/dflash2-fuse.cu
 new file mode 100644
-index 000000000..4acd7659b
+index 0000000..4acd765
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/dflash2-fuse.cu
 @@ -0,0 +1,461 @@
@@ -2953,7 +2673,7 @@ index 000000000..4acd7659b
 +}
 diff --git a/ggml/src/ggml-cuda/dflash2.cu b/ggml/src/ggml-cuda/dflash2.cu
 new file mode 100644
-index 000000000..52cb5b1c5
+index 0000000..52cb5b1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/dflash2.cu
 @@ -0,0 +1,595 @@
@@ -3554,7 +3274,7 @@ index 000000000..52cb5b1c5
 +}
 diff --git a/ggml/src/ggml-cuda/dflash2.cuh b/ggml/src/ggml-cuda/dflash2.cuh
 new file mode 100644
-index 000000000..99c660072
+index 0000000..99c6600
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/dflash2.cuh
 @@ -0,0 +1,24 @@
@@ -3583,7 +3303,7 @@ index 000000000..99c660072
 +int  ggml_cuda_dflash2_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 +void ggml_cuda_dflash2_alloc_deps(const ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 7eb493455..e8de5e0bf 100644
+index 55f66c4..1ffea92 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -7,6 +7,8 @@
@@ -3595,7 +3315,7 @@ index 7eb493455..e8de5e0bf 100644
  #include "fattn.cuh"
  
  template <int ncols1>
-@@ -1219,6 +1221,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1249,6 +1251,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
  
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_set_device(ctx.device);
@@ -3607,7 +3327,7 @@ index 7eb493455..e8de5e0bf 100644
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 24d8518ec..1788b63c6 100644
+index 5d131a0..c025c68 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -14,11 +14,14 @@
@@ -3636,7 +3356,7 @@ index 24d8518ec..1788b63c6 100644
      // fusion is not universally faster on Pascal
      if (cc < GGML_CUDA_CC_VOLTA) {
          return false;
-@@ -2010,6 +2017,16 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+@@ -2174,6 +2181,16 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
  
  // try and fuse nodes and return the number of nodes to skip
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -3653,7 +3373,7 @@ index 24d8518ec..1788b63c6 100644
      if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
          return n;
      }
-@@ -2322,7 +2339,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2486,7 +2503,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
              const ggml_tensor * up_bias_tensor   = get_bias_tensor(up_bias_n, up_n, bias_op);
              const ggml_tensor * gate_bias_tensor = get_bias_tensor(gate_bias_n, gate_n, bias_op);
  
@@ -3662,7 +3382,7 @@ index 24d8518ec..1788b63c6 100644
                  continue;
              }
  
-@@ -2375,7 +2392,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2539,7 +2556,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
              bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
                        (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
  
@@ -3672,7 +3392,7 @@ index 24d8518ec..1788b63c6 100644
                  continue;
              }
  
-@@ -2608,6 +2626,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+@@ -2778,6 +2796,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
      };
  
      ggml_cuda_set_device(cuda_ctx->device);
@@ -3681,7 +3401,7 @@ index 24d8518ec..1788b63c6 100644
      for (int i = 0; i < cgraph->n_nodes; ++i) {
          ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
          ggml_cuda_gather_gdn_prologue(cgraph, i, params);
-@@ -2824,7 +2844,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -3001,7 +3021,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
          }
          const ggml_tensor * src0 = node->src[0];
          const ggml_tensor * src1 = node->src[1];
@@ -3691,7 +3411,7 @@ index 24d8518ec..1788b63c6 100644
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e57a2c3ee..d90ac4a18 100644
+index 760a7d9..a54d03e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,3 +1,4 @@
@@ -3723,7 +3443,7 @@ index e57a2c3ee..d90ac4a18 100644
  #include "ggml-cuda/dsv4-hc.cuh"
  #include "ggml-cuda/set.cuh"
  #include "ggml-cuda/set-rows.cuh"
-@@ -2301,6 +2305,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2345,6 +2349,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_SLEEP:
              ggml_cuda_op_sleep(ctx, dst);
              break;
@@ -3739,7 +3459,7 @@ index e57a2c3ee..d90ac4a18 100644
          case GGML_OP_LIGHTNING_INDEXER:
              ggml_cuda_lightning_indexer(ctx, dst);
              break;
-@@ -2449,12 +2462,53 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+@@ -2493,12 +2506,53 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
      return true;
  }
  
@@ -3793,7 +3513,7 @@ index e57a2c3ee..d90ac4a18 100644
  
      GGML_UNUSED(backend);
  }
-@@ -2659,6 +2713,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -2698,6 +2752,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
  
  static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
      bool graph_evaluated_or_captured = false;
@@ -3802,7 +3522,7 @@ index e57a2c3ee..d90ac4a18 100644
  
      // flag used to determine whether it is an integrated_gpu
      const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
-@@ -2816,6 +2872,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2855,6 +2911,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  ggml_cuda_internal_async_join(*cuda_ctx, node);
  
                  int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
@@ -3810,7 +3530,7 @@ index e57a2c3ee..d90ac4a18 100644
  
                  // only the first node of a fused group can join
                  for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
-@@ -2854,6 +2911,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2893,6 +2950,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                      GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                  }
                  GGML_ASSERT(ok);
@@ -3818,7 +3538,7 @@ index e57a2c3ee..d90ac4a18 100644
  
                  if (!is_concurrent_event_active) {
                      try_launch_concurrent_event(node);
-@@ -2916,6 +2974,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2955,6 +3013,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
  
      ggml_cuda_set_device(cuda_ctx->device);
@@ -3826,7 +3546,7 @@ index e57a2c3ee..d90ac4a18 100644
  
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
-@@ -2934,7 +2993,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2973,7 +3032,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
          if (graph_compatible) {
              const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
  
@@ -3840,7 +3560,7 @@ index e57a2c3ee..d90ac4a18 100644
                  // Warmup: need at least 2 calls with no property change on the 2nd call
                  if (!properties_changed) {
                      graph->warmup_complete = true;
-@@ -2962,6 +3026,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3001,6 +3065,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      }
  #endif // USE_CUDA_GRAPH
  
@@ -3849,7 +3569,7 @@ index e57a2c3ee..d90ac4a18 100644
      if (use_cuda_graph && cuda_graph_update_required) {
          // Start CUDA graph capture
          {
-@@ -3620,6 +3686,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3678,6 +3744,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              {
                  struct ggml_tensor * a = op->src[0];
                  struct ggml_tensor * b = op->src[1];
@@ -3859,7 +3579,7 @@ index e57a2c3ee..d90ac4a18 100644
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
-@@ -4090,6 +4159,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4142,6 +4211,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
          case GGML_OP_SOLVE_TRI:
              return true;
@@ -3871,7 +3591,7 @@ index e57a2c3ee..d90ac4a18 100644
          case GGML_OP_LIGHTNING_INDEXER:
              return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
          case GGML_OP_TOP_K_MASK:
-@@ -4274,6 +4348,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4326,6 +4400,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
  
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
@@ -3885,19 +3605,19 @@ index e57a2c3ee..d90ac4a18 100644
          return (void *)ggml_backend_cuda_comm_init;
      }
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index ab739452d..c7b5a546b 100644
+index 162cf86..f68f0d0 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
-@@ -9,6 +9,8 @@
- #include "mmq-few.cuh"
+@@ -10,6 +10,8 @@
  #include "mmvf.cuh"
  #include "mmvq.cuh"
+ #include "mm-small-k.cuh"
 +#include "dflash2.cuh"
 +#include "u4.cuh"
  
  #include <cctype>
  #include <cstring>
-@@ -853,6 +855,14 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
+@@ -900,6 +902,14 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
  }
  
  void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -3914,7 +3634,7 @@ index ab739452d..c7b5a546b 100644
      if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {
 diff --git a/ggml/src/ggml-cuda/smallops-fattn.cuh b/ggml/src/ggml-cuda/smallops-fattn.cuh
 new file mode 100644
-index 000000000..54b97d04f
+index 0000000..54b97d0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
 @@ -0,0 +1,401 @@
@@ -4321,7 +4041,7 @@ index 000000000..54b97d04f
 +}
 diff --git a/ggml/src/ggml-cuda/smallops-kernels.cuh b/ggml/src/ggml-cuda/smallops-kernels.cuh
 new file mode 100644
-index 000000000..e64d6a6f2
+index 0000000..e64d6a6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/smallops-kernels.cuh
 @@ -0,0 +1,258 @@
@@ -4585,7 +4305,7 @@ index 000000000..e64d6a6f2
 +}
 diff --git a/ggml/src/ggml-cuda/smallops-topk.cu b/ggml/src/ggml-cuda/smallops-topk.cu
 new file mode 100644
-index 000000000..eed2e7328
+index 0000000..eed2e73
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/smallops-topk.cu
 @@ -0,0 +1,182 @@
@@ -4773,7 +4493,7 @@ index 000000000..eed2e7328
 +}
 diff --git a/ggml/src/ggml-cuda/smallops.cu b/ggml/src/ggml-cuda/smallops.cu
 new file mode 100644
-index 000000000..be8f2afd9
+index 0000000..be8f2af
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/smallops.cu
 @@ -0,0 +1,478 @@
@@ -5257,7 +4977,7 @@ index 000000000..be8f2afd9
 +}
 diff --git a/ggml/src/ggml-cuda/smallops.cuh b/ggml/src/ggml-cuda/smallops.cuh
 new file mode 100644
-index 000000000..fc9d0e358
+index 0000000..fc9d0e3
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/smallops.cuh
 @@ -0,0 +1,30 @@
@@ -5293,7 +5013,7 @@ index 000000000..fc9d0e358
 +void ggml_backend_cuda_top_k_get_row(ggml_backend_t backend, int64_t row, float * dst);
 diff --git a/ggml/src/ggml-cuda/u4-kernels.cuh b/ggml/src/ggml-cuda/u4-kernels.cuh
 new file mode 100644
-index 000000000..5042548d2
+index 0000000..5042548
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/u4-kernels.cuh
 @@ -0,0 +1,386 @@
@@ -5685,7 +5405,7 @@ index 000000000..5042548d2
 +}
 diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
 new file mode 100644
-index 000000000..7770f4369
+index 0000000..7770f43
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/u4.cu
 @@ -0,0 +1,362 @@
@@ -6053,7 +5773,7 @@ index 000000000..7770f4369
 +}
 diff --git a/ggml/src/ggml-cuda/u4.cuh b/ggml/src/ggml-cuda/u4.cuh
 new file mode 100644
-index 000000000..ecd281310
+index 0000000..ecd2813
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/u4.cuh
 @@ -0,0 +1,63 @@
@@ -6122,7 +5842,7 @@ index 000000000..ecd281310
 +}
 diff --git a/ggml/src/ggml-lprof.cpp b/ggml/src/ggml-lprof.cpp
 new file mode 100644
-index 000000000..729efcee8
+index 0000000..729efce
 --- /dev/null
 +++ b/ggml/src/ggml-lprof.cpp
 @@ -0,0 +1,45 @@
@@ -6172,7 +5892,7 @@ index 000000000..729efcee8
 +    g_data.clear();
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 741da34e4..78acf040c 100644
+index 9ff564a..f0798f0 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -942,6 +942,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
@@ -6340,328 +6060,11 @@ index 741da34e4..78acf040c 100644
  // ggml_dsv4_hc_comb
  
  struct ggml_tensor * ggml_dsv4_hc_comb(
-diff --git a/models/templates/muse-glimmer-1.5.jinja b/models/templates/muse-glimmer-1.5.jinja
-new file mode 100644
-index 000000000..57cf3bfd8
---- /dev/null
-+++ b/models/templates/muse-glimmer-1.5.jinja
-@@ -0,0 +1,290 @@
-+{%- set tools = tools | default(none) -%}
-+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
-+{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
-+{%- set cutoff_date = cutoff_date | default('2026-02-28') -%}
-+{%- set current_date = current_date | default(strftime_now('%Y-%m-%d') if strftime_now is defined else none) -%}
-+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
-+{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
-+    {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}
-+{%- endif -%}
-+{%- set deferred_render_mode = deferred_render_mode | default('tool_name_and_description') -%}
-+
-+{#- Neutralise control sequences in caller-supplied text so it cannot be
-+    tokenized as structure. "<|" is broken because every special token has the
-+    form "<|...|>"; the bare media placeholders are broken because the
-+    multimodal processor rewrites them positionally and a literal one in text
-+    would desynchronise placeholders from the attached media. -#}
-+{%- macro esc(value) -%}
-+    {{- value | string
-+        | replace('<|', '< |')
-+        | replace('<image>', '< image>')
-+        | replace('<video>', '< video>') -}}
-+{%- endmacro -%}
-+
-+{%- macro esc_header(value) -%}
-+    {{- esc(value) | replace('\r', ' ') | replace('\n', ' ') -}}
-+{%- endmacro -%}
-+
-+{%- macro esc_attr(value) -%}
-+    {{- esc_header(value)
-+        | replace('&', '&amp;')
-+        | replace('"', '&quot;')
-+        | replace("'", '&#39;')
-+        | replace('<', '&lt;')
-+        | replace('>', '&gt;') -}}
-+{%- endmacro -%}
-+
-+{%- macro render_content(content) -%}
-+    {%- if content is string -%}
-+        {{- esc(content) -}}
-+    {%- elif content is not none -%}
-+        {%- for part in content -%}
-+            {%- set part_type = part.get('type', '') -%}
-+            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
-+                {{- '<|patch|>' -}}
-+            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
-+                {{- '<|video|>' -}}
-+            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
-+                {{- esc(part.get('text', '')) -}}
-+            {%- endif -%}
-+        {%- endfor -%}
-+    {%- endif -%}
-+{%- endmacro -%}
-+
-+{%- macro render_atem(tc) -%}
-+    {%- set args = tc.function.arguments -%}
-+    {%- if args is not mapping -%}
-+        {{- raise_exception('This chat template requires tool_call.function.arguments to be a dict (mapping). The jinja sandbox has no JSON parser, so deserialize the arguments string before calling apply_chat_template.') -}}
-+    {%- endif -%}
-+    {{- '<atem:function_calls>\n<atem:invoke name="' -}}{{- esc_attr(tc.function.name) -}}{{- '">\n' -}}
-+    {%- for k, v in args.items() -%}
-+        {{- '<atem:parameter name="' -}}{{- esc_attr(k) -}}{{- '">' -}}
-+        {%- if v is boolean -%}
-+            {%- if v -%}
-+                true
-+            {%- else -%}
-+                false
-+            {%- endif -%}
-+        {%- elif v is none -%}
-+            null
-+        {%- elif v is mapping or (v is iterable and v is not string) -%}
-+            {{- esc(v | tojson) -}}
-+        {%- else -%}
-+            {{- esc(v) -}}
-+        {%- endif -%}
-+        {{- '</atem:parameter>\n' -}}
-+    {%- endfor -%}
-+    {{- '</atem:invoke>\n</atem:function_calls>' -}}
-+{%- endmacro -%}
-+
-+{#- One function line, as the training renderer prints it. Deferred: name plus description and annotation
-+    (tool_name_and_description) or annotation only (tool_name_only). Full: "additionalProperties": false is added
-+    when the schema lacks it, and empty parameters become an empty object schema. -#}
-+{%- macro fn_line(name, fn, deferred) -%}
-+    {%- set desc = fn.description if fn.description is defined and fn.description else '' -%}
-+    {%- set p = fn.parameters if fn.parameters is defined and fn.parameters else {} -%}
-+    {%- if deferred -%}
-+        {%- set desc = ('' if deferred_render_mode == 'tool_name_only' else desc ~ ' ') ~ '[deferred: use tool_search to load full schema]' -%}
-+        {{- '\n{"name": ' ~ esc(name | tojson) ~ ', "description": ' ~ esc(desc | tojson) ~ ', "defer_loading": true}' -}}
-+    {%- else -%}
-+        {%- if p is mapping and p | length == 0 -%}
-+            {%- set p = '{"type": "object", "properties": {}, "additionalProperties": false}' -%}
-+        {%- elif p is mapping and 'additionalProperties' not in p -%}
-+            {%- set p = (p | tojson)[:-1] ~ ', "additionalProperties": false}' -%}
-+        {%- else -%}
-+            {%- set p = p | tojson -%}
-+        {%- endif -%}
-+        {{- '\n{"name": ' ~ esc(name | tojson) ~ ', "description": ' ~ esc(desc | tojson) ~ ', "parameters": ' ~ esc(p) ~ '}' -}}
-+    {%- endif -%}
-+{%- endmacro -%}
-+
-+{#- tools: OpenAI function tools, plus namespace tools {"type": "namespace", "name", "description", "defer_loading",
-+    "tools": [function, ...]}. In a deferred namespace, functions without their own flag inherit the deferral; only
-+    when some are true and some explicitly false do the explicitly eager ones keep their full schema. -#}
-+{%- macro render_tool_defs(tools) -%}
-+    {{- 'In this environment you have access to a set of tools you can use to answer the user\'s question.\n\n' -}}
-+    {{- 'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n' -}}
-+    {{- '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n' -}}
-+    {{- 'String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n' -}}
-+    {{- 'Here are the functions available in JSONSchema format:\n' -}}
-+    {%- set td = namespace(meta='', fns='', loose=false) -%}
-+    {%- for tool in tools -%}
-+        {%- if tool.type is defined and tool.type == 'namespace' -%}
-+            {%- set ns_deferred = tool.defer_loading is defined and tool.defer_loading -%}
-+            {%- set ns_desc = tool.description if tool.description is defined and tool.description else '' -%}
-+            {%- set members = tool.tools if tool.tools is defined and tool.tools else [] -%}
-+            {%- set flags = namespace(t=false, f=false) -%}
-+            {%- for m in members -%}
-+                {%- set d = (m.function if m.function is defined else m).defer_loading -%}
-+                {%- set flags.t = flags.t or d is not sameas false -%}
-+                {%- set flags.f = flags.f or d is sameas false -%}
-+            {%- endfor -%}
-+            {%- if ns_deferred -%}
-+                {%- set ns_desc = '[deferred: use tool_search to load descriptions and schemas]' if deferred_render_mode == 'tool_name_only' else (ns_desc ~ ' ' if ns_desc else '') ~ '[deferred: use tool_search to discover functions]' -%}
-+            {%- endif -%}
-+            {%- set td.meta = td.meta ~ '\n{"name": ' ~ esc(tool.name | tojson) ~ ', "description": ' ~ esc(ns_desc | tojson) ~ (', "has_deferred_functions": true}' if ns_deferred else '}') -%}
-+            {%- for m in members -%}
-+                {%- set mfn = m.function if m.function is defined else m -%}
-+                {%- set eager = flags.t and flags.f and mfn.defer_loading is defined and mfn.defer_loading is sameas false -%}
-+                {%- if not ns_deferred or eager or deferred_render_mode == 'tool_name_only' -%}
-+                    {%- set td.fns = td.fns ~ fn_line(tool.name ~ '.' ~ mfn.name, mfn, (not eager) if ns_deferred else (mfn.defer_loading is defined and mfn.defer_loading)) -%}
-+                {%- endif -%}
-+            {%- endfor -%}
-+        {%- else -%}
-+            {%- set fn = tool.function if tool.function is defined else tool -%}
-+            {%- set td.meta = td.meta ~ ('' if td.loose else '\n{"name": "", "description": ""}') -%}
-+            {%- set td.loose = true -%}
-+            {%- set td.fns = td.fns ~ fn_line(fn.name, fn, fn.defer_loading is defined and fn.defer_loading) -%}
-+        {%- endif -%}
-+    {%- endfor -%}
-+    {{- '// Tool metadata' ~ td.meta ~ '\n// Function schemas' ~ td.fns -}}
-+    {{- '\n\n' -}}
-+    {{- 'Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n' -}}
-+    {{- '(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n' -}}
-+    {{- 'to=example_tool_name_1.example_function_name_1\n\n' -}}
-+    {{- '<atem:function_calls>\n<atem:invoke name="example_tool_name_1.example_function_name_1">\n' -}}
-+    {{- '<atem:parameter name="example_parameter_1">value_1</atem:parameter>\n' -}}
-+    {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
-+    {{- 'to=example_tool_name_2.example_function_name_2\n\n' -}}
-+    {{- '<atem:function_calls>\n<atem:invoke name="example_tool_name_2.example_function_name_2">\n' -}}
-+    {{- '<atem:parameter name="example_parameter_2">This is the value for the second parameter\nthat can span\n"multiple" lines\n</atem:parameter>\n' -}}
-+    {{- '<atem:parameter name="example_parameter_3">value_3</atem:parameter>\n' -}}
-+    {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
-+    {{- 'Tool Use Constraints:\n' -}}
-+    {{- 'You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.' -}}
-+{%- endmacro -%}
-+
-+{%- macro render_valid_recipients(tools) -%}
-+    {%- set rns = namespace(recipients=[]) -%}
-+    {{- 'Use the appropriate recipient for each message:\n\n' -}}
-+    {%- set rns.recipients = rns.recipients + ['"self"'] -%}
-+    {{- '- "self": private reasoning and tool planning.\n' -}}
-+    {%- set rns.recipients = rns.recipients + ['"commentary"'] -%}
-+    {{- '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n' -}}
-+    {%- if tools -%}
-+        {%- set rt = namespace(first=none, names=[]) -%}
-+        {%- for tool in tools -%}
-+            {%- if tool.type is defined and tool.type == 'namespace' -%}
-+                {%- set rt.names = rt.names + [tool.name ~ '.*'] -%}
-+            {%- elif rt.first is none -%}
-+                {%- set rt.first = (tool.function if tool.function is defined else tool).name -%}
-+                {%- set rt.names = rt.names + ['[func_name] (e.g., ' ~ rt.first ~ ')'] -%}
-+            {%- endif -%}
-+        {%- endfor -%}
-+        {#- Sorted by code point, as the training renderer does. -#}
-+        {%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}
-+            {%- set rns.recipients = rns.recipients + ['"' ~ esc_header(name) ~ '"'] -%}
-+        {%- endfor -%}
-+        {{- '- "tool" or "[tool name]": the name of the tool to call.\n' -}}
-+    {%- endif -%}
-+    {%- set rns.recipients = rns.recipients + ['"user"'] -%}
-+    {{- '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n' -}}
-+    {{- '\n# Valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
-+{%- endmacro -%}
-+
-+{{- bos_token -}}
-+{%- set ns = namespace(instructions=none, rest=messages) -%}
-+{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
-+    {%- set ns.instructions = render_content(messages[0]['content'])
-+          | replace('Reasoning effort', 'Reasoning strength')
-+          | replace('Reasoning Effort', 'Reasoning Strength')
-+          | replace('reasoning effort', 'reasoning strength')
-+          | replace('REASONING EFFORT', 'REASONING STRENGTH') -%}
-+    {%- set ns.rest = messages[1:] -%}
-+{%- endif -%}
-+{%- set sys = namespace(parts=['You are an open source large language model trained by Meta Superintelligence Labs', 'Knowledge cutoff: ' ~ cutoff_date ~ '.']) -%}
-+{%- if current_date -%}
-+    {%- set sys.parts = sys.parts + ['Current date: ' ~ current_date ~ '.'] -%}
-+{%- endif -%}
-+{%- if ns.instructions -%}
-+    {%- set sys.parts = sys.parts + [ns.instructions] -%}
-+{%- endif -%}
-+{%- if tools -%}
-+    {%- set sys.parts = sys.parts + [render_tool_defs(tools) | trim] -%}
-+{%- endif -%}
-+{%- if response_format is defined and response_format is mapping and response_format.get('type') == 'json_schema' and response_format.get('json_schema') is mapping and response_format.json_schema.get('schema') is mapping -%}
-+    {%- set sys.parts = sys.parts + ["In your final response to the user's latest message the output must adhere to the following json schema: " ~ esc(response_format.json_schema.schema | tojson)] -%}
-+{%- endif -%}
-+{%- if 'reasoning strength:' not in ((ns.instructions if ns.instructions else '') | lower) -%}
-+    {%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.'] -%}
-+{%- endif -%}
-+{%- set sys.parts = sys.parts + [render_valid_recipients(tools) | trim] -%}
-+{{- '<|start|>system<|message|>' ~ sys.parts | join('\n\n') ~ '<|eot|>' -}}
-+{%- for message in ns.rest -%}
-+    {%- set role = message['role'] -%}
-+    {%- set end_token = '<|eom|>' if (not loop.last and ns.rest[loop.index0 + 1]['role'] == role) else '<|eot|>' -%}
-+    {%- if role in ['system', 'developer'] -%}
-+        {{- '<|start|>' + role + '<|message|>' -}}
-+        {{- render_content(message['content']) -}}
-+        {{- '<|eot|>' -}}
-+    {%- elif role == 'user' -%}
-+        {{- '<|start|>user<|message|>' -}}
-+        {%- if message.get('render_timestamp') and message.get('timestamp') -%}
-+            {%- set ts = message['timestamp'] -%}
-+            {%- if ts is string -%}
-+                {{- '[' ~ esc_header(ts) ~ '] ' -}}
-+            {%- elif ts.strftime is defined -%}
-+                {{- '[' ~ (ts.strftime('%a %Y-%m-%d %H:%M %Z') | trim) ~ '] ' -}}
-+            {%- endif -%}
-+        {%- endif -%}
-+        {{- render_content(message['content']) -}}
-+        {{- '<|eot|>' -}}
-+    {%- elif role == 'tool' -%}
-+        {%- set tname = message.get('name') -%}
-+        {%- if not tname -%}
-+            {%- set tcid = message.get('tool_call_id') -%}
-+            {%- set tns = namespace(name=tcid if tcid else '') -%}
-+            {%- for m in messages -%}
-+                {%- if m.get('tool_calls') -%}
-+                    {%- for tc in m['tool_calls'] -%}
-+                        {%- if tcid is not none and tc.id is defined and tc.id == tcid -%}
-+                            {%- set tns.name = tc.function.name -%}
-+                        {%- endif -%}
-+                    {%- endfor -%}
-+                {%- endif -%}
-+            {%- endfor -%}
-+            {%- set tname = tns.name -%}
-+        {%- endif -%}
-+        {%- if not tname -%}
-+            {{- raise_exception('tool message has no name and no matching tool_call_id') -}}
-+        {%- endif -%}
-+        {{- '<|start|>tool ' -}}{{- esc_header(tname) -}}{{- '<|message|><tool_output name="' -}}{{- esc_attr(tname) -}}{{- '">\n' -}}
-+        {{- render_content(message['content']) -}}
-+        {{- '\n</tool_output><|eot|>' -}}
-+    {%- elif role == 'assistant' -%}
-+        {%- generation %}
-+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
-+        {%- if reasoning -%}
-+            {{- '<|start|>assistant to=self<|message|>' -}}{{- esc(reasoning) -}}{{- '<|eom|>' -}}
-+        {%- endif -%}
-+        {%- set body = render_content(message.get('content')) -%}
-+        {%- if message.get('tool_calls') -%}
-+            {%- if body -%}
-+                {{- '<|start|>assistant to=commentary<|message|>' + body + '<|eom|>' -}}
-+            {%- endif -%}
-+            {%- for tc in message['tool_calls'] -%}
-+                {{- '<|start|>assistant to=' -}}{{- esc_header(tc.function.name) -}}{{- '<|message|>' -}}
-+                {{- render_atem(tc) -}}
-+                {{- (end_token if loop.last else '<|eom|>') -}}
-+            {%- endfor -%}
-+        {%- elif body or not reasoning -%}
-+            {%- set recipient = message.get('recipient') or 'user' -%}
-+            {%- if recipient == 'user' -%}
-+                {%- set end_turn = true -%}
-+            {%- elif recipient in ['self', 'commentary'] -%}
-+                {%- set end_turn = false -%}
-+            {%- elif message.get('end_turn') is not none -%}
-+                {%- set end_turn = message.get('end_turn') -%}
-+            {%- else -%}
-+                {%- set end_turn = false -%}
-+            {%- endif -%}
-+            {{- '<|start|>assistant to=' -}}{{- esc_header(recipient) -}}{{- '<|message|>' -}}
-+            {{- body -}}
-+            {{- ('<|eot|>' if end_turn else '<|eom|>') -}}
-+        {%- endif -%}
-+        {%- endgeneration %}
-+    {%- endif -%}
-+{%- endfor -%}
-+{%- if add_generation_prompt -%}
-+    {{- '<|start|>assistant' -}}
-+{%- endif -%}
-diff --git a/scripts/gen-unicode-data.py b/scripts/gen-unicode-data.py
-index a9d474b56..42b750ccb 100644
---- a/scripts/gen-unicode-data.py
-+++ b/scripts/gen-unicode-data.py
-@@ -100,6 +100,7 @@ CODEPOINT_FLAG_SYMBOL      = 0x0040  # \p{S}
- CODEPOINT_FLAG_CONTROL     = 0x0080  # \p{C}
- CODEPOINT_FLAG_LOWERCASE   = 0x0200  # \p{Ll}
- CODEPOINT_FLAG_UPPERCASE   = 0x0400  # \p{Lu}
-+CODEPOINT_FLAG_TITLECASE   = 0x1000  # \p{Lt}
- 
- UNICODE_CATEGORY_TO_FLAG = {
-     "Cn": CODEPOINT_FLAG_UNDEFINED,    # Undefined
-@@ -152,6 +153,8 @@ for (cpt, cpt_lower, cpt_upper, categ, bidir) in unicode_data_iter():
-         codepoint_flags[cpt] |= CODEPOINT_FLAG_UPPERCASE
-     elif categ == "Ll":
-         codepoint_flags[cpt] |= CODEPOINT_FLAG_LOWERCASE
-+    elif categ == "Lt":
-+        codepoint_flags[cpt] |= CODEPOINT_FLAG_TITLECASE
- 
-     # lowercase conversion
-     if cpt_lower:
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index 06e63b478..38f29f19b 100644
+index f1ac0da..892edb8 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
-@@ -290,6 +290,22 @@ bool llama_batch_allocr::init(
+@@ -332,6 +332,22 @@ bool llama_batch_allocr::init(
              attn_scope.resize(n_tok, 0);
              attn_scope[i] = tok.attn_scope;
          }
@@ -6684,7 +6087,7 @@ index 06e63b478..38f29f19b 100644
      }
  
      // a span is one run of entries in one sequence
-@@ -408,6 +424,7 @@ bool llama_batch_allocr::init(
+@@ -450,6 +466,7 @@ bool llama_batch_allocr::init(
              /*.span         =*/ span.empty() ? nullptr : span.data(),
              /*.span_type    =*/ span_type.empty() ? nullptr : span_type.data(),
              /*.attn_scope   =*/ attn_scope.empty() ? nullptr : attn_scope.data(),
@@ -6692,7 +6095,7 @@ index 06e63b478..38f29f19b 100644
              /*.data         =*/ {},
          };
  
-@@ -636,6 +653,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t
+@@ -678,6 +695,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t
          /*.span         =*/ nullptr,
          /*.span_type    =*/ nullptr,
          /*.attn_scope   =*/ nullptr,
@@ -6700,7 +6103,7 @@ index 06e63b478..38f29f19b 100644
          /*.data         =*/ std::move(udata),
      };
  
-@@ -955,6 +973,7 @@ void llama_batch_allocr::clear() {
+@@ -998,6 +1016,7 @@ void llama_batch_allocr::clear() {
      n_spans = 0;
      span_type   .clear();
      attn_scope  .clear();
@@ -6708,7 +6111,7 @@ index 06e63b478..38f29f19b 100644
  
      for (auto & cur : seq_pos) {
          cur.clear();
-@@ -1013,6 +1032,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+@@ -1059,6 +1078,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
      udata->span      .resize(span.empty() ? 0 : n_tokens);
      udata->span_type .resize(span.empty() ? 0 : n_tokens);
      udata->attn_scope.resize(attn_scope.empty() ? 0 : n_tokens);
@@ -6716,7 +6119,7 @@ index 06e63b478..38f29f19b 100644
  
      udata->batch_idxs = idxs;
      udata->seq_id_data.reserve(n_tokens);
-@@ -1058,6 +1078,12 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+@@ -1104,6 +1124,12 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
          if (!attn_scope.empty()) {
              udata->attn_scope[i] = attn_scope[idxs[i]];
          }
@@ -6729,7 +6132,7 @@ index 06e63b478..38f29f19b 100644
  
          for (int s = 0; s < udata->n_seq_id[i]; ++s) {
              const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
-@@ -1106,6 +1132,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+@@ -1152,6 +1178,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
          /*.span         =*/ udata->span.empty() ? nullptr : udata->span.data(),
          /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
          /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
@@ -6737,7 +6140,7 @@ index 06e63b478..38f29f19b 100644
          /*.data         =*/ std::move(udata),
      };
  
-@@ -1527,6 +1554,14 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
+@@ -1582,6 +1609,14 @@ bool llama_batch_ext::set_attn_scope(int32_t idx, int32_t scope) {
      return true;
  }
  
@@ -6752,7 +6155,7 @@ index 06e63b478..38f29f19b 100644
  // llama_batch_ext C API
  
  llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
-@@ -1618,6 +1653,10 @@ bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_
+@@ -1724,6 +1759,10 @@ bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_
      return batch->set_attn_scope(idx, scope);
  }
  
@@ -6764,18 +6167,18 @@ index 06e63b478..38f29f19b 100644
  
  void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row) {
 diff --git a/src/llama-batch.h b/src/llama-batch.h
-index 7a9152ef5..9a02c0b72 100644
+index 0c7fcf6..ded2656 100644
 --- a/src/llama-batch.h
 +++ b/src/llama-batch.h
-@@ -63,6 +63,7 @@ struct llama_ubatch {
+@@ -70,6 +70,7 @@ struct llama_ubatch {
      int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
      int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
      int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
 +    int32_t      *  tree_parent; // [n_tokens], NULL if no entry has one, ubatch index of the parent (-1: root), see llama_batch_ext_set_tree_parent()
  
      struct data_t {
-         std::vector<llama_token>    token;
-@@ -81,6 +82,7 @@ struct llama_ubatch {
+         const ggml_tensor * embd_tensor = nullptr;
+@@ -89,6 +90,7 @@ struct llama_ubatch {
          std::vector<int32_t>        span;
          std::vector<int32_t>        span_type;
          std::vector<int32_t>        attn_scope;
@@ -6783,7 +6186,7 @@ index 7a9152ef5..9a02c0b72 100644
  
          std::vector<llama_seq_id> seq_id_data;
      };
-@@ -137,6 +139,7 @@ struct llama_batch_ext {
+@@ -145,6 +147,7 @@ struct llama_batch_ext {
          bool         output = false; // TODO: have dedicated output flags
          int32_t      span = 0; // see llama_batch_ext_set_pool_span()
          int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
@@ -6791,7 +6194,7 @@ index 7a9152ef5..9a02c0b72 100644
          std::unordered_set<llama_seq_id> seq_ids;
          std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
      };
-@@ -174,6 +177,7 @@ struct llama_batch_ext {
+@@ -190,6 +193,7 @@ struct llama_batch_ext {
      bool set_span(int32_t idx, int32_t span);
      bool set_span_type(int32_t span, int32_t type);
      bool set_attn_scope(int32_t idx, int32_t scope);
@@ -6799,7 +6202,7 @@ index 7a9152ef5..9a02c0b72 100644
  };
  
  // a helper for sanitizing, fulfilling and splitting a batch
-@@ -265,7 +269,8 @@ private:
+@@ -282,7 +286,8 @@ private:
      std::vector<int32_t>        span;       // empty if no entry has one
      uint32_t                    n_spans = 0;
      std::vector<int32_t>        span_type;  // empty if no entry has a span
@@ -6810,7 +6213,7 @@ index 7a9152ef5..9a02c0b72 100644
      using pos_set_t = std::set<llama_pos>;
      using seq_cpl_t = std::vector<bool>;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 454d4fe9e..015abfc02 100644
+index d24aa1a..8ed6cff 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,3 +1,4 @@
@@ -6818,7 +6221,7 @@ index 454d4fe9e..015abfc02 100644
  #include "llama-context.h"
  
  #include "ggml.h"
-@@ -982,9 +983,11 @@ void llama_context::sched_sync_family() {
+@@ -1022,9 +1023,11 @@ void llama_context::sched_sync_family() {
      }
  }
  
@@ -6832,7 +6235,7 @@ index 454d4fe9e..015abfc02 100644
  
      if (!sched_need_reserve) {
          return;
-@@ -1006,6 +1009,7 @@ void llama_context::sched_reserve() {
+@@ -1046,6 +1049,7 @@ void llama_context::sched_reserve() {
      LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
  
      gf_res_prev_active = nullptr;
@@ -6840,7 +6243,7 @@ index 454d4fe9e..015abfc02 100644
  
      gf_res_reserve->set_max_nodes(max_nodes);
      gf_res_reserve->reset();
-@@ -1334,6 +1338,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
+@@ -1397,6 +1401,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
  }
  
  float * llama_context::get_logits() {
@@ -6848,7 +6251,7 @@ index 454d4fe9e..015abfc02 100644
      output_reorder();
  
      return logits.data;
-@@ -1377,6 +1382,7 @@ float * llama_context::get_logits_ith(int32_t i) {
+@@ -1440,6 +1445,7 @@ float * llama_context::get_logits_ith(int32_t i) {
          }
  
          const int64_t j = output_resolve_row(i);
@@ -6856,7 +6259,7 @@ index 454d4fe9e..015abfc02 100644
          return logits.data + j*model.vocab.n_tokens();
      } catch (const std::exception & err) {
          LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
-@@ -1388,6 +1394,56 @@ float * llama_context::get_logits_ith(int32_t i) {
+@@ -1451,6 +1457,56 @@ float * llama_context::get_logits_ith(int32_t i) {
      }
  }
  
@@ -6913,7 +6316,7 @@ index 454d4fe9e..015abfc02 100644
  float * llama_context::get_embeddings() {
      output_reorder();
  
-@@ -2103,6 +2159,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2182,6 +2238,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -6922,7 +6325,7 @@ index 454d4fe9e..015abfc02 100644
      auto * res = get_gf_res_prev();
      auto * gf  = res->get_gf();
  
-@@ -2115,7 +2173,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2194,7 +2252,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
  
          n_reused++;
@@ -6933,7 +6336,7 @@ index 454d4fe9e..015abfc02 100644
          gf_res_prev_active = nullptr;
          res->reset();
  
-@@ -2139,6 +2200,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2218,6 +2279,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -6942,10 +6345,10 @@ index 454d4fe9e..015abfc02 100644
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
-@@ -2157,12 +2220,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
-         //const auto t_start_us = ggml_time_us();
- 
-         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+@@ -2240,12 +2303,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         if (ubatch.has_embd() && cparams.embeddings_input_dev) {
+             ggml_backend_sched_synchronize(sched.get());
+         }
 +        if (lph[0] == 't') ggml_lprof_since("5_prepared");
 +        ggml_lprof_scope lp_in(lph, "4_set_inputs");
          res->set_inputs(&ubatch);
@@ -6963,7 +6366,7 @@ index 454d4fe9e..015abfc02 100644
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
          ret = status;
-@@ -2437,6 +2508,33 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2525,6 +2596,33 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
      return false; // all sequences use backend sampling
  }
  
@@ -6997,7 +6400,7 @@ index 454d4fe9e..015abfc02 100644
  int llama_context::decode(const llama_batch_ext & batch_inp) {
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
-@@ -2460,6 +2558,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2548,6 +2646,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          return -1;
      }
  
@@ -7008,7 +6411,7 @@ index 454d4fe9e..015abfc02 100644
      const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
      if (has_state_row && !supports_state_row()) {
          LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
-@@ -2563,9 +2665,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2656,9 +2758,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      n_queued_tokens += n_tokens_all;
  
      output_swaps.clear();
@@ -7026,7 +6429,7 @@ index 454d4fe9e..015abfc02 100644
  
      bool did_optimize = false;
  
-@@ -2631,6 +2740,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2724,6 +2833,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      int64_t n_outputs_prev = 0;
      int64_t n_tokens_prev  = 0;
  
@@ -7046,7 +6449,7 @@ index 454d4fe9e..015abfc02 100644
      // ordering for the layer input device buffer
      llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
      ggml_backend_t  inject_backend = nullptr;
-@@ -2639,7 +2761,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2732,7 +2854,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          if (inject_backend) {
              // wait on the host: a device-side wait would stall our queue for the whole target batch,
              // which trips the Metal command buffer timeout on long prompts
@@ -7059,7 +6462,7 @@ index 454d4fe9e..015abfc02 100644
          } else {
              inject_src->synchronize();
          }
-@@ -2686,7 +2812,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2779,7 +2905,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
@@ -7069,7 +6472,7 @@ index 454d4fe9e..015abfc02 100644
  
          if (!res) {
              // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
-@@ -2745,7 +2873,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2838,7 +2966,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              if (n_outputs) {
                  GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                  GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
@@ -7080,7 +6483,7 @@ index 454d4fe9e..015abfc02 100644
              }
          }
  
-@@ -2830,7 +2960,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2923,7 +3053,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                  float * embd_nextn_out = embd_nextn.data + offset*n_embd;
  
                  GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
@@ -7095,7 +6498,7 @@ index 454d4fe9e..015abfc02 100644
                  extract_all_idxs = extract_all_idxs || !masked;
              }
          }
-@@ -2854,6 +2990,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2947,6 +3083,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          n_outputs_prev += n_outputs;
          n_tokens_prev  += ubatch.n_tokens;
@@ -7103,7 +6506,7 @@ index 454d4fe9e..015abfc02 100644
      } while (mctx->next());
  
      if (layer_inp_dev && ev_layer_inp_written) {
-@@ -2927,6 +3064,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3020,6 +3157,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              for (uint32_t i = 0; i < n_outputs; ++i) {
                  output_ids[out_ids[i]] = i;
              }
@@ -7115,7 +6518,7 @@ index 454d4fe9e..015abfc02 100644
          }
      }
  
-@@ -3448,6 +3590,10 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+@@ -3541,6 +3683,10 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
  ggml_status llama_context::graph_compute(
              ggml_cgraph * gf,
                     bool   batched) {
@@ -7126,7 +6529,7 @@ index 454d4fe9e..015abfc02 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -5117,6 +5263,12 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
+@@ -5212,6 +5358,12 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
      return res;
  }
  
@@ -7139,7 +6542,7 @@ index 454d4fe9e..015abfc02 100644
  float * llama_get_embeddings(llama_context * ctx) {
      ctx->synchronize();
  
-@@ -5345,6 +5497,10 @@ void llama_memory_seq_keep(
+@@ -5440,6 +5592,10 @@ void llama_memory_seq_keep(
      mem->seq_keep(seq_id);
  }
  
@@ -7151,7 +6554,7 @@ index 454d4fe9e..015abfc02 100644
          llama_memory_t mem,
            llama_seq_id seq_id,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 6d96a3436..609be1629 100644
+index 3a6bb23..b8ea588 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -56,7 +56,7 @@ struct llama_context {
@@ -7171,7 +6574,7 @@ index 6d96a3436..609be1629 100644
  
      float * get_embeddings();
      float * get_embeddings_ith(int32_t i);
-@@ -491,6 +492,30 @@ private:
+@@ -493,6 +494,30 @@ private:
  
      llm_graph_result * gf_res_prev_active = nullptr;
  
@@ -7203,10 +6606,10 @@ index 6d96a3436..609be1629 100644
      ggml_backend_buffer_ptr buf_output;
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 72fd4fdb4..2cb718da8 100644
+index 3df9d74..4032e33 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -203,6 +203,15 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+@@ -220,6 +220,15 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
  // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
  LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
  
@@ -7222,7 +6625,7 @@ index 72fd4fdb4..2cb718da8 100644
  // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
  LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
  
-@@ -228,6 +237,16 @@ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * mode
+@@ -245,6 +254,16 @@ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * mode
  // It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
  LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name);
  
@@ -7240,7 +6643,7 @@ index 72fd4fdb4..2cb718da8 100644
  LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 167a13688..45f8d424d 100644
+index 21967fd..5e002d9 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1,3 +1,4 @@
@@ -7288,7 +6691,7 @@ index 167a13688..45f8d424d 100644
      if (ubatch->token) {
          const int64_t n_tokens = ubatch->n_tokens;
  
-@@ -198,6 +218,10 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
+@@ -195,6 +215,10 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
  }
  
  bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
@@ -7299,7 +6702,7 @@ index 167a13688..45f8d424d 100644
      bool res = true;
  
      res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
-@@ -2867,6 +2891,26 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+@@ -2864,6 +2888,26 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
  
      auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
  
@@ -7327,10 +6730,10 @@ index 167a13688..45f8d424d 100644
      // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
      const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index c4cf62d30..18cfac65b 100644
+index dd7b20a..cd315ba 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -147,8 +147,12 @@ public:
+@@ -149,8 +149,12 @@ public:
      ggml_tensor * mixed_slots  = nullptr; // I64 [n_tok_rows], mixed path: batch index of the token rows
      ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], mixed path: embd rows, token rows are overwritten
      ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
@@ -7352,7 +6755,7 @@ index c4cf62d30..18cfac65b 100644
  
      // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
-index 69d18b223..fb9db797f 100644
+index 466afa6..e231909 100644
 --- a/src/llama-kv-cache-dsv4.cpp
 +++ b/src/llama-kv-cache-dsv4.cpp
 @@ -171,6 +171,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
@@ -7364,7 +6767,7 @@ index 69d18b223..fb9db797f 100644
      };
  
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 8ce8e0165..4feab9e9a 100644
+index 8ce8e01..4feab9e 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
 @@ -129,6 +129,13 @@ void llama_kv_cache_iswa::seq_keep(llama_seq_id seq_id) {
@@ -7382,7 +6785,7 @@ index 8ce8e0165..4feab9e9a 100644
      kv_base->seq_add(seq_id, p0, p1, shift);
      kv_swa ->seq_add(seq_id, p0, p1, shift);
 diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
-index 65aba2af7..240b6843f 100644
+index 65aba2a..240b684 100644
 --- a/src/llama-kv-cache-iswa.h
 +++ b/src/llama-kv-cache-iswa.h
 @@ -70,6 +70,7 @@ public:
@@ -7394,7 +6797,7 @@ index 65aba2af7..240b6843f 100644
      void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 129bb6da5..4d2fdc489 100644
+index ecd14c6..56374d0 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,3 +1,4 @@
@@ -7402,7 +6805,7 @@ index 129bb6da5..4d2fdc489 100644
  #include "llama-kv-cache.h"
  
  #include "llama-impl.h"
-@@ -610,6 +611,54 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+@@ -745,6 +746,54 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
      }
  }
  
@@ -7457,7 +6860,7 @@ index 129bb6da5..4d2fdc489 100644
  void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
      // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
      if (other) {
-@@ -785,6 +834,15 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
+@@ -920,6 +969,15 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool
  llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
      llama_kv_cache::slot_info_vec_t res;
  
@@ -7473,7 +6876,7 @@ index 129bb6da5..4d2fdc489 100644
      struct state_t {
          slot_info sinfo; // slot info for the ubatch
  
-@@ -1233,6 +1291,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1368,6 +1426,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
          }
      }
  
@@ -7487,7 +6890,7 @@ index 129bb6da5..4d2fdc489 100644
      // move the head at the end of the slot
      for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
          auto & head = v_heads[sinfo.strm[s]];
-@@ -1318,17 +1383,29 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+@@ -1453,17 +1518,29 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
  
      // pad the n_kv value so that the graph remains constant across batches and can be reused
      // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
@@ -7518,7 +6921,7 @@ index 129bb6da5..4d2fdc489 100644
  uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
      if (ubatch.n_seqs_unq == 1) {
          return 1;
-@@ -1752,6 +1829,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+@@ -1887,6 +1964,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
          // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
          std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
          std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
@@ -7526,7 +6929,7 @@ index 129bb6da5..4d2fdc489 100644
  
          const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
  
-@@ -1774,6 +1852,27 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+@@ -1909,6 +1987,27 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
  
              const uint64_t idst = n_kv*i;
  
@@ -7554,7 +6957,7 @@ index 129bb6da5..4d2fdc489 100644
              // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
              // the only cells that could change are the ones that are with similar positions as the
              //   ones in the batch (i.e. due to causal masking, SWA, etc.)
-@@ -1910,6 +2009,44 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+@@ -2045,6 +2144,44 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
      }
  }
  
@@ -7599,7 +7002,7 @@ index 129bb6da5..4d2fdc489 100644
  template<typename T>
  static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data, bool causal_attn) {
      if (causal_attn) {
-@@ -1934,6 +2071,30 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -2069,6 +2206,30 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
          cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
      }
  
@@ -7630,7 +7033,7 @@ index 129bb6da5..4d2fdc489 100644
      // the mask is left unallocated when the graph only stores K/V without attending
      if (attn_mask.raw && attn_mask.raw->buffer) {
          ggml_tensor * dst = attn_mask.raw;
-@@ -1986,6 +2147,15 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
+@@ -2121,6 +2282,15 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const
              set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
          }
  
@@ -7646,7 +7049,7 @@ index 129bb6da5..4d2fdc489 100644
          //const int64_t t_end = ggml_time_us();
  
          //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
-@@ -3196,7 +3366,7 @@ bool llama_kv_cache_context::apply() {
+@@ -3331,7 +3501,7 @@ bool llama_kv_cache_context::apply() {
  
      kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
      n_kv      = kv->get_n_kv(sinfos[i_cur]);
@@ -7655,7 +7058,7 @@ index 129bb6da5..4d2fdc489 100644
  
      return true;
  }
-@@ -3215,7 +3385,18 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
+@@ -3350,7 +3520,18 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
      return n_kv;
  }
  
@@ -7675,10 +7078,10 @@ index 129bb6da5..4d2fdc489 100644
  }
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index bf14ad6f2..4b6f501d0 100644
+index 07cd83e..3e15c02 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -140,6 +140,7 @@ public:
+@@ -151,6 +151,7 @@ public:
      bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
      void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
      void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -7686,7 +7089,7 @@ index bf14ad6f2..4b6f501d0 100644
      void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
      void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
  
-@@ -194,6 +195,9 @@ public:
+@@ -207,6 +208,9 @@ public:
  
      uint32_t get_n_kv(const slot_info & sinfo) const;
  
@@ -7696,7 +7099,7 @@ index bf14ad6f2..4b6f501d0 100644
      // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
      // the ubatch splits into n_slices groups of tokens with one sequence each
      // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
-@@ -323,6 +327,9 @@ private:
+@@ -336,6 +340,9 @@ private:
  
      void init_rotation(const char * name_tag);
  
@@ -7706,7 +7109,7 @@ index bf14ad6f2..4b6f501d0 100644
      // env: LLAMA_KV_CACHE_DEBUG
      int debug = 0;
  
-@@ -430,6 +437,10 @@ public:
+@@ -453,6 +460,10 @@ public:
      //
  
      uint32_t get_n_kv() const;
@@ -7717,7 +7120,7 @@ index bf14ad6f2..4b6f501d0 100644
      uint32_t get_n_kv_rows() const;
  
      ggml_type type_k() const;
-@@ -507,5 +518,6 @@ private:
+@@ -530,5 +541,6 @@ private:
      int32_t n_kv;
  
      // see llama_kv_cache::get_n_kv_rows
@@ -7726,7 +7129,7 @@ index bf14ad6f2..4b6f501d0 100644
 +    mutable uint32_t n_kv_rows = 0;
  };
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
-index 488c6cbef..39308e9be 100644
+index 488c6cb..39308e9 100644
 --- a/src/llama-kv-cells.h
 +++ b/src/llama-kv-cells.h
 @@ -127,6 +127,16 @@ public:
@@ -7747,7 +7150,7 @@ index 488c6cbef..39308e9be 100644
          return used.size();
      }
 diff --git a/src/llama-memory.h b/src/llama-memory.h
-index 37d01ed11..e9e577300 100644
+index 5c886e9..2e2eb0b 100644
 --- a/src/llama-memory.h
 +++ b/src/llama-memory.h
 @@ -142,6 +142,10 @@ struct llama_memory_i {
@@ -7762,7 +7165,7 @@ index 37d01ed11..e9e577300 100644
      virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
  
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index a59c0ce7d..331b5f21f 100644
+index 43d001b..2a78d3d 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -1,5 +1,7 @@
@@ -7773,7 +7176,7 @@ index a59c0ce7d..331b5f21f 100644
  #include "ggml-alloc.h"
  #include "ggml.h"
  #include "gguf.h"
-@@ -1214,6 +1216,12 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+@@ -1217,6 +1219,12 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
      return true;
  }
  
@@ -7786,7 +7189,7 @@ index a59c0ce7d..331b5f21f 100644
  struct ggml_tensor * llama_model_loader::create_tensor(
          const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
          const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-@@ -1448,6 +1456,27 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1451,6 +1459,27 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              matmul_weight_bufts[tn.str()] = buft;
          }
  
@@ -7814,7 +7217,7 @@ index a59c0ce7d..331b5f21f 100644
          return buft;
      };
  
-@@ -1545,6 +1574,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1548,6 +1577,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      if (duplicated) {
          size_data += ggml_nbytes(&t_meta);
      } else {
@@ -7822,7 +7225,7 @@ index a59c0ce7d..331b5f21f 100644
          n_created++;
      }
  
-@@ -1593,6 +1623,8 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1596,6 +1626,8 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
  }
  
  void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
@@ -7831,7 +7234,7 @@ index a59c0ce7d..331b5f21f 100644
      // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
      if (use_mmap || lazy.any()) {
          mappings.reserve(files.size());
-@@ -1900,11 +1932,30 @@ bool llama_model_loader::load_all_data(
+@@ -1903,11 +1935,30 @@ bool llama_model_loader::load_all_data(
              }
  
              if (check_tensors) {
@@ -7865,7 +7268,7 @@ index a59c0ce7d..331b5f21f 100644
              if (buf_mmap && cur->data == nullptr) {
                  ggml_backend_tensor_alloc(buf_mmap, cur, data);
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 4fce1ea67..065520dc1 100644
+index 4fce1ea..065520d 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -132,6 +132,8 @@ struct llama_model_loader {
@@ -7879,7 +7282,7 @@ index 4fce1ea67..065520dc1 100644
      const llama_model_tensor_buft_override * tensor_buft_overrides;
 diff --git a/src/llama-q4u.h b/src/llama-q4u.h
 new file mode 100644
-index 000000000..0593e425d
+index 0000000..0593e42
 --- /dev/null
 +++ b/src/llama-q4u.h
 @@ -0,0 +1,71 @@
@@ -7955,7 +7358,7 @@ index 000000000..0593e425d
 +    });
 +}
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index d8cd441a5..3ab07a721 100644
+index d8cd441..3ab07a7 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
 @@ -1,3 +1,4 @@
@@ -7971,123 +7374,11 @@ index d8cd441a5..3ab07a721 100644
          llama_sampler_apply(smpl.ptr, cur_p);
      }
  }
-diff --git a/src/llama-vocab-regex.cpp b/src/llama-vocab-regex.cpp
-index 86835f384..49ec83e8a 100644
---- a/src/llama-vocab-regex.cpp
-+++ b/src/llama-vocab-regex.cpp
-@@ -18,13 +18,13 @@ uint32_t cats_from_cpt(uint32_t cpt) {
- 
-     uint32_t res = 0;
-     if (flags.is_number)      { res |= CAT_N; }
--    if (flags.is_letter)      { res |= flags.is_uppercase ? CAT_LU : flags.is_lowercase ? CAT_LL : CAT_LO; }
-+    if (flags.is_letter)      { res |= flags.is_uppercase ? CAT_LU : flags.is_lowercase ? CAT_LL : flags.is_titlecase ? CAT_LT : CAT_LO; }
-     if (flags.is_accent_mark) { res |= CAT_M; }
-     if (flags.is_punctuation) { res |= CAT_P; }
-     if (flags.is_symbol)      { res |= CAT_S; }
-     if (flags.is_whitespace)  { res |= CAT_SPACE; }
-     if ('0' <= cpt && cpt <= '9') { res |= CAT_DIGIT; }
--    if ((res & (CAT_LU | CAT_LL | CAT_LO | CAT_M | CAT_N)) || cpt == '_') { res |= CAT_WORD; }
-+    if (flags.is_letter || flags.is_accent_mark || flags.is_number || cpt == '_') { res |= CAT_WORD; }
-     if (unicode_cpt_is_han(cpt)) { res |= CAT_HAN; }
-     return res;
- }
-@@ -141,10 +141,10 @@ cset none_of(std::initializer_list<cset> sets) {
-     return ~any_of(sets);
- }
- 
--const cset L     = cats(CAT_LU | CAT_LL | CAT_LO);
-+const cset L     = cats(CAT_LU | CAT_LL | CAT_LT | CAT_LO);
- const cset Lu    = cats(CAT_LU);
- const cset Ll    = cats(CAT_LL);
--const cset Lt    = cats(CAT_LO);
-+const cset Lt    = cats(CAT_LT);
- const cset Lm    = cats(CAT_LO);
- const cset Lo    = cats(CAT_LO);
- const cset M     = cats(CAT_M);
-diff --git a/src/llama-vocab-regex.h b/src/llama-vocab-regex.h
-index dd4e63bbd..ba95d05c3 100644
---- a/src/llama-vocab-regex.h
-+++ b/src/llama-vocab-regex.h
-@@ -19,7 +19,7 @@ enum cat : uint32_t {
-     CAT_N     = 1u << 0,
-     CAT_LU    = 1u << 1,
-     CAT_LL    = 1u << 2,
--    CAT_LO    = 1u << 3,  // Lt, Lm and Lo are not told apart
-+    CAT_LO    = 1u << 3,  // Lm and Lo are not told apart
-     CAT_M     = 1u << 4,
-     CAT_P     = 1u << 5,
-     CAT_S     = 1u << 6,
-@@ -27,6 +27,7 @@ enum cat : uint32_t {
-     CAT_DIGIT = 1u << 8,  // ASCII digits only
-     CAT_WORD  = 1u << 9,  // letter, mark, number or '_', for \b
-     CAT_HAN   = 1u << 10,
-+    CAT_LT    = 1u << 11,
- };
- 
- uint32_t cats_from_cpt(uint32_t cpt);
-@@ -64,7 +65,7 @@ cset none_of(std::initializer_list<cset> sets);
- extern const cset L;
- extern const cset Lu;
- extern const cset Ll;
--extern const cset Lt; // same as Lm and Lo
-+extern const cset Lt;
- extern const cset Lm;
- extern const cset Lo;
- extern const cset M;
-diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index a4c64f775..15ca961ed 100644
---- a/src/llama-vocab.cpp
-+++ b/src/llama-vocab.cpp
-@@ -366,25 +366,13 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
-     // words of the o200k regex, split on case
-     const cset upper = any_of({Lu, Lt, Lm, Lo, M});
-     const cset lower = any_of({Ll, Lm, Lo, M});
--    const expr o200k_words =
--        // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
--        (prefix + star(upper) + plus(lower) + opt(contractions_i))
--            // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
--            | (prefix + plus(upper) + star(lower) + opt(contractions_i));
--
--    // same words, but only the ASCII letters have a case
--    const cset upper_ascii = (L | M) - range("a", "z");
--    const cset lower_ascii = (L | M) - range("A", "Z");
-     const expr tekken_words =
--        // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+
--        (prefix + star(upper_ascii) + plus(lower_ascii))
--            // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*
--            | (prefix + plus(upper_ascii) + star(lower_ascii));
--    const expr tekken_words_c =
--        // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
--        (prefix + star(upper_ascii) + plus(lower_ascii) + opt(contractions_i))
--            // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
--            | (prefix + plus(upper_ascii) + star(lower_ascii) + opt(contractions_i));
-+        // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-+        (prefix + star(upper) + plus(lower))
-+            // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
-+            | (prefix + plus(upper) + star(lower));
-+    // <tekken words>(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-+    const expr o200k_words = tekken_words + opt(contractions_i);
- 
-     const expr deepseek3 =
-         // [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
-@@ -691,10 +679,9 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
-         case LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI:
-             // original regex from tokenizer.json:
-             // "<o200k words>|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
--            // only the ASCII letters have a case here, see tekken_words_c
-             res.regexes = {
--                // <tekken words with contractions>
--                tekken_words_c
-+                // <o200k words>
-+                o200k_words
-                     // \p{N}{1,3}
-                     | rep(N, 1, 3)
-                     // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 759ea5b16..e5984a333 100644
+index 634b2e9..1e8f699 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
-@@ -511,10 +511,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
+@@ -523,10 +523,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
      return inp_tokens;
  }
  
@@ -8100,7 +7391,7 @@ index 759ea5b16..e5984a333 100644
          ? build_dspark_inp_block(*this, model, inp_tokens)
          : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
      if (model.tok_norm && !model.dspark_mask_embd) {
-@@ -595,8 +595,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -607,8 +607,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
              cb(cur, "attn_out_scaled", il);
          }
  
@@ -8112,7 +7403,7 @@ index 759ea5b16..e5984a333 100644
              cb(cur, "attn_conv_out", il);
          }
  
-@@ -605,7 +607,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -617,7 +619,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
              cb(cur, "attn_post_norm", il);
          }
  
@@ -8121,7 +7412,7 @@ index 759ea5b16..e5984a333 100644
          cb(ffn_inp, "ffn_inp", il);
  
          cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
-@@ -626,8 +628,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -638,8 +640,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
                  hparams.llm_ffn_op, LLM_FFN_PAR, il);
          cb(cur, "ffn_out", il);
  
@@ -8132,7 +7423,7 @@ index 759ea5b16..e5984a333 100644
              cb(cur, "ffn_conv_out", il);
          }
  
-@@ -636,7 +639,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -648,7 +651,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
              cb(cur, "ffn_post_norm", il);
          }
  
@@ -8145,7 +7436,7 @@ index 759ea5b16..e5984a333 100644
          }
 diff --git a/src/models/dflash2-shortlist.inc b/src/models/dflash2-shortlist.inc
 new file mode 100644
-index 000000000..13da7eaaa
+index 0000000..13da7ea
 --- /dev/null
 +++ b/src/models/dflash2-shortlist.inc
 @@ -0,0 +1,900 @@
@@ -9050,7 +8341,7 @@ index 000000000..13da7eaaa
 +{-0.0096f,{-11,-21,54,-22,0,-19}}, {0.0529f,{-4,-18,-50,-35,-22,14}}, {-0.6263f,{40,2,15,6,32,4}}, {0.2611f,{1,54,35,20,3,0}},
 +};
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
-index c37e962b9..aa2daf699 100644
+index 66cb1c1..07dc510 100644
 --- a/src/models/dflash2.cpp
 +++ b/src/models/dflash2.cpp
 @@ -1,6 +1,9 @@
@@ -9083,7 +8374,7 @@ index c37e962b9..aa2daf699 100644
      // ggml_cont copies even when the tensor is already contiguous
      if (!ggml_is_contiguous(hidden) || hidden->ne[1] != n_tokens) {
          hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);
-@@ -112,12 +119,16 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+@@ -108,12 +115,16 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
          ggml_tensor * term = ggml_mul(ctx0, weight, values);
          result = result ? ggml_add(ctx0, result, term) : term;
      }
@@ -9102,7 +8393,7 @@ index c37e962b9..aa2daf699 100644
      ggml_context * ctx0 = g.ctx0;
      auto         & res  = g.res;
  
-@@ -138,6 +149,23 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+@@ -134,6 +145,23 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
      const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
      const int64_t row_used   = top_k + top_k * top_k;
  
@@ -9126,7 +8417,7 @@ index c37e962b9..aa2daf699 100644
      ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
      ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
      ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-@@ -212,6 +240,31 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+@@ -208,6 +236,31 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
      ggml_build_forward_expand(g.gf, packed);
  }
  
@@ -9157,8 +8448,8 @@ index c37e962b9..aa2daf699 100644
 +
  llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params) : graph_base(params) {
      ASSERT_EMBD_OR_TOKEN(ubatch);
-     if (ubatch.embd || ubatch.embd_row) {
-@@ -220,9 +273,24 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+     if (ubatch.has_embd() || ubatch.embd_row) {
+@@ -216,9 +269,24 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
      }
  
      ggml_tensor * inp_tokens = build_inp_tokens();
@@ -9186,10 +8477,10 @@ index c37e962b9..aa2daf699 100644
 +    build_dflash2_selector(*this, model, inp_tokens, partial);
  }
 diff --git a/src/models/models.h b/src/models/models.h
-index b1468afb2..83f2c853b 100644
+index 8a27c7a..cde4af5 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1721,7 +1721,7 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1729,7 +1729,7 @@ struct llama_model_dflash : public llama_model_base {
          void          build_inject_ctx_mix();
          void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
          ggml_tensor * build_inp_tokens();
@@ -9198,7 +8489,7 @@ index b1468afb2..83f2c853b 100644
          ggml_tensor * build_logits(ggml_tensor * cur);
          ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
      };
-@@ -1762,7 +1762,7 @@ struct llama_model_dflash : public llama_model_base {
+@@ -1770,7 +1770,7 @@ struct llama_model_dflash : public llama_model_base {
      static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
  
      // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
@@ -9208,7 +8499,7 @@ index b1468afb2..83f2c853b 100644
      // DSpark block input from mask_embd, run by the base layers and the Mistral Large 4 graph
      static ggml_tensor * build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens);
 diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
-index 88311adb0..74523dff9 100644
+index 88311ad..74523df 100644
 --- a/src/models/muse-glimmer.cpp
 +++ b/src/models/muse-glimmer.cpp
 @@ -93,6 +93,18 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
@@ -9243,135 +8534,8 @@ index 88311adb0..74523dff9 100644
  
              gate = ggml_sigmoid(ctx0, gate);
              cb(gate, "attn_gate_sig", il);
-diff --git a/src/unicode-data.cpp b/src/unicode-data.cpp
-index c37456aed..96bc41b95 100644
---- a/src/unicode-data.cpp
-+++ b/src/unicode-data.cpp
-@@ -221,13 +221,13 @@ const std::initializer_list<std::pair<uint32_t, uint16_t>> unicode_ranges_flags
- {0x0001BD, 0x0204},
- {0x0001C0, 0x0004},
- {0x0001C4, 0x0404},
--{0x0001C5, 0x0004},
-+{0x0001C5, 0x1004},
- {0x0001C6, 0x0204},
- {0x0001C7, 0x0404},
--{0x0001C8, 0x0004},
-+{0x0001C8, 0x1004},
- {0x0001C9, 0x0204},
- {0x0001CA, 0x0404},
--{0x0001CB, 0x0004},
-+{0x0001CB, 0x1004},
- {0x0001CC, 0x0204},
- {0x0001CD, 0x0404},
- {0x0001CE, 0x0204},
-@@ -264,7 +264,7 @@ const std::initializer_list<std::pair<uint32_t, uint16_t>> unicode_ranges_flags
- {0x0001EE, 0x0404},
- {0x0001EF, 0x0204},
- {0x0001F1, 0x0404},
--{0x0001F2, 0x0004},
-+{0x0001F2, 0x1004},
- {0x0001F3, 0x0204},
- {0x0001F4, 0x0404},
- {0x0001F5, 0x0204},
-@@ -1615,16 +1615,16 @@ const std::initializer_list<std::pair<uint32_t, uint16_t>> unicode_ranges_flags
- {0x001F70, 0x0204},
- {0x001F7E, 0x0001},
- {0x001F80, 0x0204},
--{0x001F88, 0x0004},
-+{0x001F88, 0x1004},
- {0x001F90, 0x0204},
--{0x001F98, 0x0004},
-+{0x001F98, 0x1004},
- {0x001FA0, 0x0204},
--{0x001FA8, 0x0004},
-+{0x001FA8, 0x1004},
- {0x001FB0, 0x0204},
- {0x001FB5, 0x0001},
- {0x001FB6, 0x0204},
- {0x001FB8, 0x0404},
--{0x001FBC, 0x0004},
-+{0x001FBC, 0x1004},
- {0x001FBD, 0x0040},
- {0x001FBE, 0x0204},
- {0x001FBF, 0x0040},
-@@ -1632,7 +1632,7 @@ const std::initializer_list<std::pair<uint32_t, uint16_t>> unicode_ranges_flags
- {0x001FC5, 0x0001},
- {0x001FC6, 0x0204},
- {0x001FC8, 0x0404},
--{0x001FCC, 0x0004},
-+{0x001FCC, 0x1004},
- {0x001FCD, 0x0040},
- {0x001FD0, 0x0204},
- {0x001FD4, 0x0001},
-@@ -1648,7 +1648,7 @@ const std::initializer_list<std::pair<uint32_t, uint16_t>> unicode_ranges_flags
- {0x001FF5, 0x0001},
- {0x001FF6, 0x0204},
- {0x001FF8, 0x0404},
--{0x001FFC, 0x0004},
-+{0x001FFC, 0x1004},
- {0x001FFD, 0x0040},
- {0x001FFF, 0x0001},
- {0x002000, 0x0008},
-diff --git a/src/unicode.cpp b/src/unicode.cpp
-index 4dfb9f133..2f685ee42 100644
---- a/src/unicode.cpp
-+++ b/src/unicode.cpp
-@@ -922,7 +922,7 @@ std::vector<size_t> unicode_split_kimi_k2(const std::vector<uint32_t> & cpts, co
-         // [\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]
-         auto _is_lower = [&] (const size_t pos) -> bool {
-             const auto flags = _get_flags(pos);
--            return ((flags.is_letter && !flags.is_uppercase) || flags.is_accent_mark) && !_is_han(pos);
-+            return ((flags.is_letter && !flags.is_uppercase && !flags.is_titlecase) || flags.is_accent_mark) && !_is_han(pos);
-         };
- 
-         // [^\r\n\p{L}\p{N}]
-@@ -1425,7 +1425,7 @@ std::vector<size_t> unicode_split_flint_words(const std::vector<uint32_t> & cpts
-         // [\p{Ll}\p{Lm}\p{Lo}\p{M}]: letters except uppercase, plus marks (Lt shares the Lm/Lo byte)
-         auto _is_lower_class = [&] (const size_t pos) {
-             const auto f = _get_flags(pos);
--            return f.is_accent_mark || (f.is_letter && !f.is_uppercase);
-+            return f.is_accent_mark || (f.is_letter && !f.is_uppercase && !f.is_titlecase);
-         };
-         auto _is_ps = [&] (const size_t pos) {
-             const auto f = _get_flags(pos);
-diff --git a/src/unicode.h b/src/unicode.h
-index b432f7de7..850eb7561 100644
---- a/src/unicode.h
-+++ b/src/unicode.h
-@@ -20,6 +20,7 @@ struct unicode_cpt_flags {
-         LOWERCASE       = 0x0200,  // regex: \p{Ll}
-         UPPERCASE       = 0x0400,  // regex: \p{Lu}
-         NFD             = 0x0800,
-+        TITLECASE       = 0x1000,  // regex: \p{Lt}
-     };
- 
-     // codepoint type
-@@ -36,6 +37,7 @@ struct unicode_cpt_flags {
-     uint16_t is_lowercase   : 1;  // regex: \p{Ll}
-     uint16_t is_uppercase   : 1;  // regex: \p{Lu}
-     uint16_t is_nfd         : 1;
-+    uint16_t is_titlecase   : 1;  // regex: \p{Lt}
- 
-     // decode from uint16
-     inline unicode_cpt_flags(const uint16_t flags = 0) {
-@@ -54,6 +56,7 @@ struct unicode_cpt_flags {
-         is_lowercase   = (flags & LOWERCASE)   ? 1 : 0;
-         is_uppercase   = (flags & UPPERCASE)   ? 1 : 0;
-         is_nfd         = (flags & NFD)         ? 1 : 0;
-+        is_titlecase   = (flags & TITLECASE)   ? 1 : 0;
- #else
- #error Unexpected or undefined __BYTE_ORDER__
- #endif
-@@ -76,6 +79,7 @@ struct unicode_cpt_flags {
-             + is_lowercase   * LOWERCASE
-             + is_uppercase   * UPPERCASE
-             + is_nfd         * NFD
-+            + is_titlecase   * TITLECASE
-             ;
- 
-         return result;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 3c61e1c06..b00a60d48 100644
+index 3c61e1c..b00a60d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -230,6 +230,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
@@ -9385,301 +8549,9 @@ index 3c61e1c06..b00a60d48 100644
  if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
      llama_build(test-fp8.cpp)
      set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
-diff --git a/tests/pre-tokenizer/known-mismatches.txt b/tests/pre-tokenizer/known-mismatches.txt
-index 71df18388..5d63a94bd 100644
---- a/tests/pre-tokenizer/known-mismatches.txt
-+++ b/tests/pre-tokenizer/known-mismatches.txt
-@@ -1,12 +1,6 @@
- # texts (0-based index in texts.txt) where llama.cpp does not match the reference yet, not checked by test-unicode
- 2 DEEPSEEK_LLM: 21-23 79-81 137-139 195-197 253-255 311-313 369-371 427-429 485-487 543-545 601-603 659-661 717-719 775-777 833-835 891-893 949-951 1007-1009 1065-1067 1123-1125 1180-1184 1218-1391 1412-1416 1471-1473 1529-1531 1587-1589 1645-1647 1703-1705 1761-1763 1819-1821 1877-1879 1935-1937 1993-1995 2051-2053 2109-2111 2167-2169 2225-2227 2283-2285 2341-2343 2399-2401 2457-2459 2515-2517 2573-2575 2631-2633 2689-2691 2747-2749 2805-2807 2863-2865 2921-2923 2979-2981 3037-3039 3095-3097 3153-3155 3211-3213 3269-3271 3327-3329 3367-3368 3371 3377-3379 3381 3384 3386 3388-3389 3401 3403-3404 3406-3408 3411 3413 3415 3417 3428-3429 3431 3433-3436 3440 3443-3444 3447 3450-3451 3453 3455 3468 3471 3475-3476 3478-3480 3482 3485 3489 3491-3494 3496-3498 3500 3502 3505 3507 3510-3515 3517-3518 3521 3524 3527-3529 3532 3537-3540 3543 3545-3548 3550 3555-3557 3561-3562 3564-3567 3573 3576 3578 3580 3585 3588-3594 3601 3603-3605 3608 3612-3613 3616 3619-3621 3626-3628 3630 3637 3640 3642-3647 3650 3652-3653 3655 3660-3661 3663-3664 3666-3668 3670-3671 3673 3676 3678 3680-3681 3683-3684 3687-3689 3692 3696-3697 3704-3707 3710 3714 3716-3717 3721 3728-3730 3735 3737-3739 3741 3744 3746 3748 3750 3753 3755-3756 3759 3762-3765 3767-3770 3772-3775 3777 3789-3790 3793 3795-3796 3799-3801 3804 3806-3807 3810-3811 3813 3816 3824-3825 3829 3831-3832 3835 3837-3838 3840 3844-3847 3851-3852 3854 3856 3858 3862-3863
--20 TEKKEN: 36-39 41 46 56 152-155 157 162 172 790-793 795 800 810 906-909 911 916 926 1080-1083 1085 1090 1100 1104 1138-1141 1143 1148 1158 2032 2066-2069 2071 2076 2086 2089 2147 2205 2263 2356-2359 2361 2376 2379 2472-2475 2477 2492 2530-2533 2535 2550 2588-2591 2593 2608 2670 2704-2707 2709 2714 2724 2762-2765 2767 2782 2820-2823 2825 2840 2878-2881 2883 2898 2936-2939 2941 2956 2994-2997 2999 3014 3249 3369 3373 3375 3377-3378 3382 3384 3387 3398-3399 3401-3402 3408 3421 3423 3426 3430 3432 3435 3441 3448 3450 3452 3456-3457 3463 3465 3469 3474 3477 3479 3481 3487 3491 3495 3499 3501 3508 3514 3519 3521-3522 3531 3534 3538 3540-3541 3544-3545 3547 3552-3553 3555 3557 3561 3564 3566-3567 3569 3573 3576 3579 3582-3584 3588 3591 3593 3597-3599 3601 3603 3607 3609 3612 3614 3616 3620-3621 3625 3627 3635-3636 3642 3645-3647 3658-3660 3663 3665 3669-3670 3678 3680 3685 3691 3696 3700 3704 3706 3711 3715 3718 3720 3734 3737-3738 3745 3750 3753 3759-3760 3765-3768 3774 3780 3786 3793 3800 3803 3807-3808 3814 3817 3822 3828 3835-3842 3844 3847 3849-3852 3855 3860 3862
--29 GPT4O: 36-39 41 46 56 152-155 157 162 172 790-793 795 800 810 906-909 911 916 926 1080-1083 1085 1090 1100 1104 1138-1141 1143 1148 1158 2032 2066-2069 2071 2076 2086 2089 2147 2205 2263 2356-2359 2361 2376 2379 2472-2475 2477 2492 2530-2533 2535 2550 2588-2591 2593 2608 2670 2704-2707 2709 2714 2724 2762-2765 2767 2782 2820-2823 2825 2840 2878-2881 2883 2898 2936-2939 2941 2956 2994-2997 2999 3014 3249 3369 3375 3377-3378 3384 3387 3398-3399 3401-3402 3408 3421 3423 3426 3430 3432 3435 3441 3448 3450 3452 3456-3457 3465 3469 3474 3479 3481 3487 3491 3499 3501 3508 3514 3519 3521 3531 3534 3538 3540-3541 3544-3545 3547 3552-3553 3555 3557 3561 3564 3566-3567 3569 3573 3576 3582-3584 3591 3593 3597-3599 3601 3603 3607 3609 3614 3616 3620-3621 3627 3635-3636 3642 3645-3647 3658 3663 3665 3669 3678 3680 3685 3691 3696 3700 3704 3706 3715 3718 3720 3734 3737-3738 3745 3750 3753 3759-3760 3765-3768 3774 3780 3786 3793 3800 3803 3807-3808 3814 3817 3822 3828 3835-3842 3844 3847 3849-3852 3855 3860 3862
- 30 SUPERBPE: 1182 1240-1241 1296-1299 1356-1357 1414 3371 3451 3476 3482 3517 3537 3566-3567 3666 3688 3717 3770 3796 3807 3831 3844-3845
--41 MINIMAX_M2: 36-39 41 46 56 152-155 157 162 172 790-793 795 800 810 906-909 911 916 926 1080-1083 1085 1090 1100 1104 1138-1141 1143 1148 1158 2032 2066-2069 2071 2076 2086 2089 2147 2205 2263 2356-2359 2361 2376 2379 2472-2475 2477 2492 2530-2533 2535 2550 2588-2591 2593 2608 2670 2704-2707 2709 2714 2724 2762-2765 2767 2782 2820-2823 2825 2840 2878-2881 2883 2898 2936-2939 2941 2956 2994-2997 2999 3014 3249 3369 3375 3377-3378 3384 3387 3398-3399 3401-3402 3408 3421 3423 3426 3430 3432 3435 3441 3448 3450 3452 3456-3457 3465 3469 3474 3479 3481 3487 3491 3499 3501 3508 3514 3519 3521 3531 3534 3538 3540-3541 3544-3545 3547 3552-3553 3555 3557 3561 3564 3566-3567 3569 3573 3576 3582-3584 3591 3593 3597-3599 3601 3603 3607 3609 3614 3616 3620-3621 3627 3635-3636 3642 3645-3647 3658 3663 3665 3669 3678 3680 3685 3691 3696 3700 3704 3706 3715 3718 3720 3734 3737-3738 3745 3750 3753 3759-3760 3765-3768 3774 3780 3786 3793 3800 3803 3807-3808 3814 3817 3822 3828 3835-3842 3844 3847 3849-3852 3855 3860 3862
- 42 AFMOE: 44 102 160 218 276 334 368-372 392 450 624 682 740 1088 1146 1184 1242 1300 1358 1412-1413 1415 2074 2132 2190 2248 2306 2364 2422 2480 2538 2552-2556 2587-2595 2598-2599 2603 2608 2630-2634 2654 2712 2770 2834 2892 2948-2949 3002 3292 3326-3330 3350 3366-3368 3371 3373 3383 3394 3399 3403 3406 3408 3423 3425 3430 3433-3434 3442 3461 3464 3472 3475 3477 3479-3481 3487 3496-3497 3510 3512 3541-3542 3556 3562-3564 3569 3572 3577 3584-3586 3592 3598 3601 3606 3612 3621 3626-3627 3642 3656 3658 3660-3661 3672-3674 3680 3682 3689 3691 3694 3701-3702 3704-3705 3708 3711 3714 3719 3725 3727 3739 3741 3747 3755 3759 3764-3766 3769 3774 3777 3779 3786 3789-3791 3799 3806 3812-3815 3819-3821 3825 3834 3837 3847 3849-3853 3855-3856 3858 3863
--44 YOUTU: 39 155 793 909 1083 1141 2069 2263 2298-2300 2303 2318 2359 2475 2533 2591 2707 2765 3398 3400-3401 3419 3421 3481 3531 3533 3555 3569 3574 3591 3597 3663 3685 3689 3715 3738 3753 3786 3822 3835 3837 3844 3852 3862
--47 TINY_AYA: 39 155 368-371 793 909 1083 1141 1218-1222 1242 1246 1253-1262 1264-1269 1274 1300 1412-1413 1415 2069 2263 2298-2300 2303 2318 2359 2475 2533 2591 2707 2765 2823 2881 2939 2997 3368 3384 3386 3389 3398 3400-3401 3417 3419 3421 3433-3435 3444 3447 3451 3457 3468 3475 3479 3481 3492 3502 3512-3513 3517 3519 3528 3531 3533 3537 3543 3545 3553 3555-3556 3562 3567 3569 3574 3577 3586 3591-3592 3597 3599 3601 3612 3640 3660 3663 3665 3671 3678 3683-3685 3689 3706 3715 3729 3738-3739 3753 3762 3764 3767-3768 3773-3774 3777 3786 3790 3804 3806 3811 3822 3835 3837 3844 3852 3862
--54 GRANITE_EMB_MULTI: 36-39 41 46 56 152-155 157 162 172 790-793 795 800 810 906-909 911 916 926 1080-1083 1085 1090 1100 1104 1138-1141 1143 1148 1158 2032 2066-2069 2071 2076 2086 2089 2147 2205 2263 2356-2359 2361 2376 2379 2472-2475 2477 2492 2530-2533 2535 2550 2588-2591 2593 2608 2670 2704-2707 2709 2714 2724 2762-2765 2767 2782 2820-2823 2825 2840 2878-2881 2883 2898 2936-2939 2941 2956 2994-2997 2999 3014 3249 3369 3375 3377-3378 3384 3387 3398-3399 3401-3402 3408 3421 3423 3426 3430 3432 3435 3441 3448 3450 3452 3456-3457 3465 3469 3474 3479 3481 3487 3491 3499 3501 3508 3514 3519 3521 3531 3534 3538 3540-3541 3544-3545 3547 3552-3553 3555 3557 3561 3564 3566-3567 3569 3573 3576 3582-3584 3591 3593 3597-3599 3601 3603 3607 3609 3614 3616 3620-3621 3627 3635-3636 3642 3645-3647 3658 3663 3665 3669 3678 3680 3685 3691 3696 3700 3704 3706 3715 3718 3720 3734 3737-3738 3745 3750 3753 3759-3760 3765-3768 3774 3780 3786 3793 3800 3803 3807-3808 3814 3817 3822 3828 3835-3842 3844 3847 3849-3852 3855 3860 3862
-+47 TINY_AYA: 368-371 1218-1222 1242 1246 1253-1262 1264-1269 1274 1300 1412-1413 1415 3368 3384 3386 3389 3417 3433-3435 3444 3447 3451 3468 3475 3479 3492 3502 3512-3513 3517 3528 3537 3543 3545 3556 3562 3567 3577 3586 3591-3592 3601 3612 3640 3660 3663 3671 3678 3683-3684 3689 3706 3729 3739 3762 3764 3767-3768 3773-3774 3777 3790 3804 3806 3811 3844
- 56 LAGUNA: 9 67 125 183 241 299 357 415 473 522-579 589 647 705 763 821 879 937 995 1053 1111 1169 1227 1285 1343 1401 1459 1517 1575 1633 1691 1749 1807 1865 1923 1981 2039 2097 2155 2213 2271 2329 2387 2445 2503 2561 2619 2677 2735 2793 2851 2909 2967 3025 3083 3141 3199 3257 3315 3367 3374 3376 3379 3402 3406 3408 3422-3423 3428 3438 3445 3456 3462 3473-3474 3476 3478-3479 3482-3483 3492 3497 3502-3503 3509 3512 3514 3517-3519 3529 3531 3535 3540 3543 3545 3549 3551-3552 3555 3565 3567 3577 3585-3586 3591-3592 3598 3620 3623 3630 3636 3638-3639 3645-3646 3650 3652 3659 3665 3669 3675 3680-3681 3702-3703 3715-3716 3724 3734 3739-3740 3745 3747 3753 3760 3762 3767 3775 3779 3787 3789 3801 3810 3820 3827 3838 3855-3856 3862
--62 FLINT: 39 155 793 909 1083 1141 2069 2263 2298-2300 2303 2318 2359 2475 2533 2591 2707 2765 2939 2997 3398 3400-3401 3419 3421 3457 3481 3531 3533 3553 3555 3569 3574 3591 3597 3663 3685 3689 3715 3738 3753 3767 3786 3822 3835 3837 3844 3852 3862
-diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index ced03a00b..7d9383a7b 100644
---- a/tests/test-chat.cpp
-+++ b/tests/test-chat.cpp
-@@ -7910,66 +7910,10 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
-             .run();
-     }
- 
--    // Olala format tests
--    {
--        auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
--        tst.specials({ "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" });
--
--        // The generation prompt opens the analysis channel, the answer follows in the final channel
--        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
--            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
--            .expect(message_assist_thoughts)
--            .run();
--
--        // Without reasoning extraction the analysis channel stays in the content
--        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
--            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
--            .expect_content("<|channel_start|>analysis<|content|>I'm\nthinking<|channel_end|>Hello, world!\nWhat's up?")
--            .run();
--
--        // A tool call after an empty answer, its id is kept
--        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
--                 "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function</name>"
--                 "<arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>")
--            .tools({ special_function_tool })
--            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
--            .expect_reasoning("I'm\nthinking")
--            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", "call_0" } })
--            .run();
--
--        // Parallel calls, written over several lines
--        tst.test("<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
--                 "    <call id=\"call_1\">\n        <name>special_function</name>\n        <arguments>{\"arg1\": 1}</arguments>\n    </call>\n"
--                 "    <call id=\"call_2\">\n        <name>special_function_with_opt</name>\n        <arguments>{\"arg1\": 1, \"arg2\": 2}</arguments>\n    </call>\n"
--                 "</toolcalls><|channel_end|>")
--            .tools({ special_function_tool, special_function_tool_with_optional_param })
--            .parallel_tool_calls(true)
--            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
--            .expect_tool_calls({
--                { "special_function", R"({"arg1": 1})", "call_1" },
--                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", "call_2" },
--            })
--            .run();
--
--        // Tool markup in the answer is content, not a call
--        tst.test("<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>")
--            .tools({ special_function_tool })
--            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
--            .expect_content("Call it like <toolcalls></toolcalls>")
--            .run();
--
--        // Structured output
--        tst.test("I need JSON<|channel_end|><|channel_start|>final<|content|>" R"({"amount": 123.45, "date": "2025-12-03"})" "<|channel_end|>")
--            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
--            .json_schema(invoice_schema)
--            .expect_reasoning("I need JSON")
--            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
--            .run();
--    }
--
-     // Muse Spark format tests
-     {
-         auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
-+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
- 
-         const std::string call_markup =
-             "<atem:function_calls>\n"
-@@ -7979,14 +7923,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
-             "</atem:function_calls>";
- 
-         // A plain answer behaves as it does for Muse Glimmer
--        tst.test(" to=user<|message|>Hello, world!\nWhat's up?<|eot|>")
-+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
-             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-             .expect(message_assist)
-             .run();
- 
-         // A commentary message is user facing content, not reasoning
-         tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
--                 "<|start|>assistant to=user<|message|>Done!<|eot|>")
-+                 "<|start|>assistant to=user<|message|>Done!")
-             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-             .expect_content("Hello, world!\nWhat's up?Done!")
-             .run();
-@@ -8004,7 +7948,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
-         // Reasoning still reaches the reasoning channel with commentary in the picture
-         tst.test(" to=self<|message|>Thinking.<|eom|>"
-                  "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
--                 "<|start|>assistant to=user<|message|>Hello!<|eot|>")
-+                 "<|start|>assistant to=user<|message|>Hello!")
-             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-             .expect_reasoning("Thinking.")
-             .expect_content("Working on it.Hello!")
-@@ -8027,6 +7971,138 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
-             .run();
-     }
- 
-+    // Muse Glimmer 1.5 format tests
-+    {
-+        auto tst = peg_tester("models/templates/muse-glimmer-1.5.jinja", detailed_debug);
-+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
-+
-+        const std::string call_markup =
-+            "<atem:function_calls>\n"
-+            "<atem:invoke name=\"special_function\">\n"
-+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
-+            "</atem:invoke>\n"
-+            "</atem:function_calls>";
-+
-+        const std::string call_markup_with_opt =
-+            "<atem:function_calls>\n"
-+            "<atem:invoke name=\"special_function_with_opt\">\n"
-+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
-+            "<atem:parameter name=\"arg2\">2</atem:parameter>\n"
-+            "</atem:invoke>\n"
-+            "</atem:function_calls>";
-+
-+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
-+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect(message_assist_thoughts)
-+            .run();
-+
-+        // Commentary announces the work, then the tool call follows in the same generation
-+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
-+                 "<|start|>assistant to=commentary<|message|>Let me look that up.<|eom|>"
-+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
-+            .tools({ special_function_tool })
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect_reasoning("I'm\nthinking")
-+            .expect_content("Let me look that up.")
-+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
-+            .expect_rules({ "tool-0", "tool-calls" })
-+            .run();
-+
-+        // Required tool choice after a reasoning message, with no commentary in between
-+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
-+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
-+            .tools({ special_function_tool })
-+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect(message_assist_call_thoughts)
-+            .run();
-+
-+        // Parallel calls, one message per call, the first name is a prefix of the second
-+        tst.test(" to=special_function<|message|>" + call_markup + "<|eom|>"
-+                 "<|start|>assistant to=special_function_with_opt<|message|>" + call_markup_with_opt)
-+            .tools({ special_function_tool, special_function_tool_with_optional_param })
-+            .parallel_tool_calls(true)
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect_tool_calls({
-+                { "special_function", R"({"arg1": 1})", {} },
-+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
-+            })
-+            .run();
-+
-+        tst.test(" to=special_function_with_opt<|message|>" + call_markup_with_opt)
-+            .tools({ special_function_tool, special_function_tool_with_optional_param })
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
-+            .run();
-+
-+        // Structured output after a reasoning message
-+        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
-+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .json_schema(invoice_schema)
-+            .expect_reasoning("I need to output the invoice details in JSON")
-+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
-+            .run();
-+    }
-+
-+    // Olala format tests
-+    {
-+        auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
-+        tst.specials({ "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" });
-+
-+        // The generation prompt opens the analysis channel, the answer follows in the final channel
-+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect(message_assist_thoughts)
-+            .run();
-+
-+        // Without reasoning extraction the analysis channel stays in the content
-+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
-+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
-+            .expect_content("<|channel_start|>analysis<|content|>I'm\nthinking<|channel_end|>Hello, world!\nWhat's up?")
-+            .run();
-+
-+        // A tool call after an empty answer, its id is kept
-+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
-+                 "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function</name>"
-+                 "<arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>")
-+            .tools({ special_function_tool })
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect_reasoning("I'm\nthinking")
-+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", "call_0" } })
-+            .run();
-+
-+        // Parallel calls, written over several lines
-+        tst.test("<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
-+                 "    <call id=\"call_1\">\n        <name>special_function</name>\n        <arguments>{\"arg1\": 1}</arguments>\n    </call>\n"
-+                 "    <call id=\"call_2\">\n        <name>special_function_with_opt</name>\n        <arguments>{\"arg1\": 1, \"arg2\": 2}</arguments>\n    </call>\n"
-+                 "</toolcalls><|channel_end|>")
-+            .tools({ special_function_tool, special_function_tool_with_optional_param })
-+            .parallel_tool_calls(true)
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect_tool_calls({
-+                { "special_function", R"({"arg1": 1})", "call_1" },
-+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", "call_2" },
-+            })
-+            .run();
-+
-+        // Tool markup in the answer is content, not a call
-+        tst.test("<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>")
-+            .tools({ special_function_tool })
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .expect_content("Call it like <toolcalls></toolcalls>")
-+            .run();
-+
-+        // Structured output
-+        tst.test("I need JSON<|channel_end|><|channel_start|>final<|content|>" R"({"amount": 123.45, "date": "2025-12-03"})" "<|channel_end|>")
-+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
-+            .json_schema(invoice_schema)
-+            .expect_reasoning("I need JSON")
-+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
-+            .run();
-+    }
-+
-     // GPT-OSS format tests
-     {
-         auto tst = peg_tester("models/templates/openai-gpt-oss-120b.jinja", detailed_debug);
-diff --git a/tests/test-mtmd-impl.cpp b/tests/test-mtmd-impl.cpp
-index 10b675cc0..23fff5b27 100644
---- a/tests/test-mtmd-impl.cpp
-+++ b/tests/test-mtmd-impl.cpp
-@@ -630,6 +630,32 @@ static std::string video_sequence_to_str(testing & t, mtmd_helper_video_seq & vi
-     return out;
- }
- 
-+MAKE_TEST(test_video_frame_indices_muse_glimmer) {
-+    // { source frames, fps, sample count, sample position, expected index from torch.linspace(...).long() }
-+    const std::vector<std::tuple<int32_t, float, int32_t, int32_t, int32_t>> cases = {
-+        {     1, 30.0f,   1,   0,     0 },
-+        {   360, 60.0f,  12,   2,    65 },
-+        {   456, 24.0f,  38,  18,   221 },
-+        {  2000, 25.0f, 160,  80,  1005 },
-+        {   706, 24.0f,  58,  19,   234 },
-+        {   344, 30.0f,  22,  15,   245 },
-+        { 25339, 30.0f, 600, 396, 16750 },
-+    };
-+
-+    for (const auto & [n_frames, fps, n, pos, expected] : cases) {
-+        const mtmd_helper_video_stream_info src = { 64, 64, fps, n_frames, -1.0f, 0, 0 };
-+        const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, nullptr, src.width, src.height, n_frames, fps);
-+        test_video_source video(n_frames);
-+        video.configure(cfg, src, 0.0f);
-+        const std::string name = std::to_string(n_frames) + " frames";
-+        if (t.assert_equal(name + " sample count", (size_t) n, video.frame_indices.size())) {
-+            t.assert_equal(name + " first", 0, video.frame_indices.front());
-+            t.assert_equal(name + " last", n_frames - 1, video.frame_indices.back());
-+            t.assert_equal(name + " sample " + std::to_string(pos), expected, video.frame_indices[pos]);
-+        }
-+    }
-+}
-+
- MAKE_TEST(test_video_sequence_qwen3vl) {
-     mtmd_hparams hparams;
-     hparams.patch_size = 16;
 diff --git a/tests/test-smallops.cpp b/tests/test-smallops.cpp
 new file mode 100644
-index 000000000..77a7218a1
+index 0000000..77a7218
 --- /dev/null
 +++ b/tests/test-smallops.cpp
 @@ -0,0 +1,305 @@
@@ -9990,7 +8862,7 @@ index 000000000..77a7218a1
 +}
 diff --git a/tests/test-tree-real.cpp b/tests/test-tree-real.cpp
 new file mode 100644
-index 000000000..0ffca61d9
+index 0000000..0ffca61
 --- /dev/null
 +++ b/tests/test-tree-real.cpp
 @@ -0,0 +1,220 @@
@@ -10216,7 +9088,7 @@ index 000000000..0ffca61d9
 +}
 diff --git a/tests/test-tree-sampling.cpp b/tests/test-tree-sampling.cpp
 new file mode 100644
-index 000000000..8fe5f43ee
+index 0000000..8fe5f43
 --- /dev/null
 +++ b/tests/test-tree-sampling.cpp
 @@ -0,0 +1,193 @@
@@ -10415,7 +9287,7 @@ index 000000000..8fe5f43ee
 +}
 diff --git a/tests/test-tree.cpp b/tests/test-tree.cpp
 new file mode 100644
-index 000000000..0f8a72fb3
+index 0000000..0f8a72f
 --- /dev/null
 +++ b/tests/test-tree.cpp
 @@ -0,0 +1,126 @@
@@ -10545,99 +9417,8 @@ index 000000000..0f8a72fb3
 +    e_lin .print("linear draft + seq_rm (today)");
 +    e_neg .print("CONTROL same tree without tree_parent");
 +}
-diff --git a/tools/mtmd/models/models.h b/tools/mtmd/models/models.h
-index 23f6aadb8..3f41c8a03 100644
---- a/tools/mtmd/models/models.h
-+++ b/tools/mtmd/models/models.h
-@@ -1179,6 +1179,7 @@ private:
- struct mtmd_graph_muse_glimmer : mtmd_graph {
-     mtmd_graph_muse_glimmer(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
-     ggml_cgraph * build() override;
-+    ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
- };
- 
- struct mtmd_graph_inkling2v : mtmd_graph {
-diff --git a/tools/mtmd/models/muse-glimmer.cpp b/tools/mtmd/models/muse-glimmer.cpp
-index 04853d829..9aaef680b 100644
---- a/tools/mtmd/models/muse-glimmer.cpp
-+++ b/tools/mtmd/models/muse-glimmer.cpp
-@@ -1,5 +1,11 @@
- #include "models.h"
- 
-+ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x) const {
-+    ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
-+    ggml_prec_set_acc(cur, GGML_PREC_BF16);
-+    return cur;
-+}
-+
- // MuseGlimmer vision encoder: 50-layer ViT with 2D RoPE, sparse block-diagonal
- // window attention (every 4th + last layer global), pixel-shuffle downsample, then
- // adapter MLP + LLM's vision_projection.
-diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
-index 5d66735a8..11356c453 100644
---- a/tools/mtmd/mtmd-helper.cpp
-+++ b/tools/mtmd/mtmd-helper.cpp
-@@ -682,14 +682,22 @@ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_
-         target_frames = n;
-         fps_target    = (float) n / duration;
- 
--        // same frames as the reference processors:
--        // MuseGlimmer uses float64 linspace truncation; Qwen3VL/LFM3 round to nearest integer
--        const double step = n > 1 && src.n_frames > 1 ? (double) (src.n_frames - 1) / (n - 1) : 0.0;
-+        const int32_t last = n > 1 && src.n_frames > 1 ? src.n_frames - 1 : 0;
-         frame_indices.resize(n);
--        for (int32_t i = 0; i < n; i++) {
--            frame_indices[i] = tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER
--                             ? (int32_t) (i * step)
--                             : (int32_t) std::nearbyint(i * step);
-+        if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
-+            // torch.linspace(...).long() computes each half from the nearest endpoint in float32.
-+            const float step = n > 1 ? (float) last / (n - 1) : 0.0f;
-+            for (int32_t i = 0; i < n - 1; i++) {
-+                frame_indices[i] = i < n / 2 ? (int32_t) (i * step)
-+                                             : (int32_t) std::fma(-step, (float) (n - 1 - i), (float) last);
-+            }
-+            frame_indices.back() = last;
-+        } else {
-+            // Qwen3VL and LFM3 round to the nearest integer.
-+            const double step = n > 1 ? (double) last / (n - 1) : 0.0;
-+            for (int32_t i = 0; i < n; i++) {
-+                frame_indices[i] = (int32_t) std::nearbyint(i * step);
-+            }
-         }
-         src_fps      = src.fps;
-         n_src_frames = src.n_frames;
-diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
-index bfce82a8b..86192803b 100644
---- a/tools/mtmd/mtmd.cpp
-+++ b/tools/mtmd/mtmd.cpp
-@@ -5022,9 +5022,9 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
-         const int32_t max_frames = (preproc && preproc->get_video_max_frames() > 0)
-                                  ? preproc->get_video_max_frames() : 600;
-         int32_t n = (int32_t)((double) src_n_frames * (double) cfg.fps / (double) src_fps);
--        n = std::min(std::max(2, n), std::min(max_frames, src_n_frames));
-+        n = std::min(n, std::min(max_frames, src_n_frames));
-         n = std::max(2, (n / 2) * 2);
--        cfg.n_frames = n;
-+        cfg.n_frames = std::min(n, src_n_frames);
-         // Leave frame_width/height = 0 so ffmpeg emits raw RGB24 and preprocess_video_frame applies exact Lanczos
-         return cfg;
-     }
-diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
-index 974f22319..f6c72fec1 100644
---- a/tools/mtmd/mtmd.h
-+++ b/tools/mtmd/mtmd.h
-@@ -64,7 +64,7 @@ enum mtmd_video_template {
-     MTMD_VIDEO_TEMPLATE_LFM3,         // "<X.X seconds>" before every group of 2 frames
-     MTMD_VIDEO_TEMPLATE_LFM3_OMNI,    // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
-     MTMD_VIDEO_TEMPLATE_QWEN3VL,      // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
--    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float64 linspace trunc)
-+    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float32 linspace trunc)
- };
- 
- // opaque types
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1..888ab0775 100644
+index 0be126f..f298d83 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1,3 +1,4 @@
@@ -10653,15 +9434,17 @@ index 7907794b1..888ab0775 100644
  #include <filesystem>
  #include <random>
  #include <utility>
-@@ -163,6 +165,7 @@ struct server_batch {
+@@ -200,7 +202,8 @@ struct server_batch {
          int32_t span = 0;
          int32_t span_type = 0;
          int32_t attn_scope = 0;
+-        int32_t i_embd = -1;
 +        int32_t tree_parent = -1; // index in tokens, see llama_batch_ext_set_tree_parent()
-         int32_t i_embd = -1; // row in embd, -1 if this is a token
++        int32_t i_embd = -1; // row in embd, -1 if this is a token
+         const server_media * media = nullptr;
      };
      std::vector<token> tokens;
-@@ -273,6 +276,7 @@ struct server_batch {
+@@ -330,6 +333,7 @@ struct server_batch {
              view.tokens.back().span       = t.span;
              view.tokens.back().span_type  = t.span_type;
              view.tokens.back().attn_scope = t.attn_scope;
@@ -10669,7 +9452,7 @@ index 7907794b1..888ab0775 100644
          }
      }
  };
-@@ -319,6 +323,10 @@ struct server_slot {
+@@ -376,6 +380,10 @@ struct server_slot {
      std::vector<std::vector<llama_token_data>> spec_draft_q;
      llama_tokens spec_prompt;
      std::vector<int32_t> spec_i_batch;
@@ -10680,7 +9463,7 @@ index 7907794b1..888ab0775 100644
      common_prompt_checkpoint spec_ckpt;
      bool spec_is_replay = false;
      std::mt19937 spec_synth_rng;
-@@ -487,6 +495,8 @@ struct server_slot {
+@@ -544,6 +552,8 @@ struct server_slot {
  
          if (can_speculate()) {
              spec_draft.clear();
@@ -10689,7 +9472,7 @@ index 7907794b1..888ab0775 100644
              spec_i_batch.clear();
              spec_ckpt.clear();
          }
-@@ -631,7 +641,13 @@ struct server_slot {
+@@ -696,7 +706,13 @@ struct server_slot {
  
      // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
      bool use_spec_rejection() const {
@@ -10704,7 +9487,7 @@ index 7907794b1..888ab0775 100644
      }
  
      void add_token(const completion_token_output & token) {
-@@ -709,15 +725,23 @@ struct server_slot {
+@@ -774,15 +790,23 @@ struct server_slot {
              auto pos0 = prompt.tokens.pos_next();
  
              add_ok &= batch.add(id, sampled, pos0++, true, false);
@@ -10731,7 +9514,7 @@ index 7907794b1..888ab0775 100644
      }
  
      void release() {
-@@ -3877,8 +3901,20 @@ private:
+@@ -3920,8 +3944,20 @@ private:
              }
          }
  
@@ -10752,7 +9535,7 @@ index 7907794b1..888ab0775 100644
              pre_decode();
          } catch (const std::exception & e) {
              SRV_ERR("pre_decode() failed: %s\n", e.what());
-@@ -3933,6 +3969,7 @@ private:
+@@ -3976,6 +4012,7 @@ private:
                  scoped_timer t(t_decode, n_decode);
                  // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
  
@@ -10760,7 +9543,7 @@ index 7907794b1..888ab0775 100644
                  batch.render(off, n_tokens);
                  bool ok = decode(n_batch, off);
  #ifdef DEBUG_TIMINGS
-@@ -3957,6 +3994,7 @@ private:
+@@ -4000,6 +4037,7 @@ private:
  
              try {
                  scoped_timer t(t_post_decode, n_post_decode);
@@ -10768,7 +9551,7 @@ index 7907794b1..888ab0775 100644
                  post_decode(n_tokens, off);
              } catch (const std::exception & e) {
                  SRV_ERR("post_decode() failed: %s\n", e.what());
-@@ -4206,6 +4244,15 @@ private:
+@@ -4249,6 +4287,15 @@ private:
  
                          const bool spec_reject = slot.use_spec_rejection();
  
@@ -10784,7 +9567,7 @@ index 7907794b1..888ab0775 100644
                          common_speculative_get_draft_params(spec.get(), slot.id) = {
                              /* .drafting = */ true,
                              /* .n_max    = */ n_draft_max,
-@@ -4216,6 +4263,8 @@ private:
+@@ -4259,6 +4306,8 @@ private:
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
@@ -10793,7 +9576,7 @@ index 7907794b1..888ab0775 100644
                          };
  
                          drafting.push_back(&slot);
-@@ -4226,9 +4275,17 @@ private:
+@@ -4269,9 +4318,17 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -10813,7 +9596,7 @@ index 7907794b1..888ab0775 100644
          }
  
          // make checkpoints if needed
-@@ -4284,6 +4341,8 @@ private:
+@@ -4327,6 +4384,8 @@ private:
              slot.handle_last_sampled_token(batch);
          });
  
@@ -10822,7 +9605,7 @@ index 7907794b1..888ab0775 100644
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
          int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
-@@ -5036,6 +5095,7 @@ private:
+@@ -5077,6 +5136,7 @@ private:
          if (victim->can_speculate()) {
              victim->spec_draft.clear();
              victim->spec_draft_q.clear();
@@ -10830,7 +9613,7 @@ index 7907794b1..888ab0775 100644
              victim->spec_i_batch.clear();
              victim->spec_ckpt.clear();
              victim->spec_is_replay = false;
-@@ -5095,8 +5155,23 @@ private:
+@@ -5136,8 +5196,23 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -10854,7 +9637,7 @@ index 7907794b1..888ab0775 100644
              if (ret == 0 && has_output) {
                  llama_synchronize(ctx_tgt);
              }
-@@ -5171,8 +5246,9 @@ private:
+@@ -5212,8 +5287,9 @@ private:
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
          if (spec) {
@@ -10866,7 +9649,7 @@ index 7907794b1..888ab0775 100644
                  ok = common_speculative_process(spec.get(), batch.view);
              });
  
-@@ -5291,11 +5367,16 @@ private:
+@@ -5332,11 +5408,16 @@ private:
              llama_token id;
              {
                  scoped_timer timer(t_sampl, n_sampl);
@@ -10883,7 +9666,7 @@ index 7907794b1..888ab0775 100644
              common_sampler_accept(slot.smpl.get(), id, true);
  
              // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
-@@ -5347,9 +5428,21 @@ private:
+@@ -5388,9 +5469,21 @@ private:
              // batch indices of the draft tokens, used to get the token probabilities below
              auto spec_i_batch = std::move(slot.spec_i_batch);
  
@@ -10906,7 +9689,7 @@ index 7907794b1..888ab0775 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -5359,7 +5452,14 @@ private:
+@@ -5400,7 +5493,14 @@ private:
                  const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
  
                  std::vector<llama_token> accepted;
@@ -10922,7 +9705,7 @@ index 7907794b1..888ab0775 100644
                      // synthetic acceptance replaces verification entirely, so it comes first
                      accepted = server_sample_and_accept_synth(
                              slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-@@ -5373,14 +5473,11 @@ private:
+@@ -5414,14 +5514,11 @@ private:
                  }
  
                  GGML_ASSERT(accepted.size() >= 1);
@@ -10939,7 +9722,7 @@ index 7907794b1..888ab0775 100644
                  // check for partial draft acceptance
                  if (n_rollback > 0) {
                      if (use_ckpt_tgt) {
-@@ -5443,13 +5540,23 @@ private:
+@@ -5484,13 +5581,23 @@ private:
              }
  
              // add accepted tokens to the prompt

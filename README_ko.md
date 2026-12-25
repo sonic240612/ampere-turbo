@@ -32,42 +32,58 @@
 
 ---
 
-> **참고:** 단일 24 GB NVIDIA Ampere GPU(`sm_86`, RTX 3090 / 3090 Ti / A6000)에서 **Muse-Glimmer-1.5-30B**(Unsloth `UD-Q4_K_XL` 및 Meta 공식 `INT4-Q4_K`)를 256K `q8_0` KV 캐시, DFlash-2 투기적 디코딩(Speculative Decoding), 비전(Vision) 입력과 함께 최고 속도로 구동하도록 설계·튜닝되었습니다.
+> **참고:** 단일 24 GB NVIDIA Ampere GPU(`sm_86`, RTX 3090 / 3090 Ti / A6000)에서 **Muse-Glimmer-1.5-30B**(Unsloth `UD-Q4_K_XL` 및 Meta 공식 `INT4-Q4_K`)를 256K `q8_0` KV 캐시, DFlash-2 투기적 디코딩(Speculative Decoding), 이미지 및 비디오 멀티모달 입력(비디오는 FFmpeg 필요)과 함께 최고 속도로 구동하도록 설계·튜닝되었습니다.
 
 ## 왜 Ampere Turbo인가?
 
 - **디코드와 프리필 각각의 최고 경로 결합:** 디코드 구간(`ncol <= 32`)은 `glimmer-turbo`의 저지연 경로(`Q4_U`/`Q4_US` INT4 Tensor Core `mma.sync.aligned.m16n8k64`, L2 가중치 프리페치, DFlash-2 32노드 적응형 드래프트 트리, `smallops` 퓨전)를 그대로 유지하고, 프리필 구간(`ncol >= 64`)은 `Amperite`에서 이식한 공유 메모리 타일링 W4A4/W4A8 GEMM(`ampere_prefill_mul_mat`)으로 라우팅합니다.
 - **초장문 프리필 대폭 가속:** 기존 `Q4_US` 디코드 전용 빌드 대비 16K 프리필 **1.79배(`2,623.8 t/s`)**, 240K 프리필 **+38.1%(`1,203.9 t/s`)** 빨라졌으며 240K TTFT를 **76초 단축**했습니다. 정확도(NIAH 5/5, Vision OCR 4/4)도 그대로 유지됩니다.
 - **Basalt 스타일 웹 대시보드 & 프록시 내장 (`serve/`):** 외부 패키지 설치 없이 Python 표준 라이브러리만으로 동작하며, 모델 전환·로드/언로드, 실시간 Decode/Prefill 스파크라인, GPU/CPU 텔레메트리, OpenAI 호환 프록시, 요청·추론·툴콜 모니터(`/api-monitor`), 내장 채팅 드로어를 지원합니다.
-- **깔끔한 패치 레이어 구조:** 고정된 `llama.cpp` 커밋(`e922afc`) 위에 4개의 독립 패치로 구성되어 추적과 유지보수가 쉽습니다.
+- **깔끔한 패치 레이어 구조:** 고정된 `llama.cpp` 최신 커밋(`4d2408ea`) 위에 독립 패치 레이어로 구성되어 추적과 유지보수가 쉽습니다.
 
 ---
 
 ## 벤치마크
 
-단일 **RTX 3090 (24 GB)**, 전력 제한 **245 W**, Windows x64, CUDA 13, 256K 컨텍스트(GGUF 빌드 `q8_0` KV 캐시), `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` + DFlash-2 드래프터 + Vision `mmproj` 기준 실측 결과입니다.
+단일 **RTX 3090 (24 GB)**, 전력 제한 **245 W**, Windows 11 x64, CUDA 13.2, 256K 컨텍스트(`q8_0` KV 캐시), `Muse-Glimmer-1.5-30B` + DFlash-2 32-노드 적응형 트리 + Vision `mmproj`, **최신 `llama.cpp @ 4d2408ea`** 기준 실측 결과입니다(LoRA 미적용):
 
-| 측정 항목 | **Ampere Turbo (W4A4)** | Q4_US (`glimmer-turbo`, 245W) | Amperite NVFP4 (245W) | Amperite INT8 (245W) |
-| --- | ---: | ---: | ---: | ---: |
-| **단문 5종 평균 Decode** | **175.7 t/s** | 179.5 t/s | 146.8 t/s | 107.0 t/s |
-| **16K Prefill / Decode** | **2,623.8** / **328.6 t/s** | 1,462.7 / 265.3 t/s | 2,228.4 / 189.1 t/s | 1,727.1 / 146.4 t/s |
-| **32K Prefill / Decode** | **2,439.3** / 238.3 t/s | 1,397.3 / 255.9 t/s | 1,946.2 / 123.7 t/s | 1,587.9 / 140.5 t/s |
-| **64K Prefill / Decode** | **2,108.5** / **269.8 t/s** | 1,277.9 / 234.7 t/s | 1,635.1 / 143.2 t/s | 1,381.3 / 79.2 t/s |
-| **120K Prefill / Decode** | **1,715.2** / **244.5 t/s** | 1,116.6 / 182.3 t/s | 945.5 / 66.8 t/s | 1,129.8 / 87.9 t/s |
-| **240K Prefill / Decode** | **1,203.9** / **197.3 t/s** | 871.8 / 147.8 t/s | 602.7 / 44.0 t/s | 807.0 / 60.0 t/s |
-| **240K TTFT** | **200.2 초** | 276.2 초 | 398.9 초 | 297.9 초 |
-| **Vision OCR (4/4)** | **2.03 초** | 2.58 초 | 2.41 초 | 3.02 초 |
-| **피크 VRAM / 로드 시간** | 22,374 MiB / 12.78 초 | 22,421 MiB / 13.22 초 | 19,319 MiB / 3.58 초 | 19,861 MiB / 3.54 초 |
+<p align="center">
+  <img src="assets/bench-overview.png" alt="Ampere Turbo Benchmark Overview" width="900">
+</p>
+<p align="center">
+  <img src="assets/bench-rankings.png" alt="Ampere Turbo Workload and Prefill Speed Rankings" width="900">
+</p>
 
-- **전 구간(16K~240K) Prefill 최고 속도:** `Q4_US` 대비 16K **1.79배**, 240K **+38.1%** 빠르며 240K TTFT를 276.2초에서 **200.2초**로 단축했습니다.
-- **장문 Decode 및 정확도 유지:** 16K~240K Cold-Prefix NIAH **5/5 통과**, Vision OCR **4/4(2.03초)** 달성, 240K Decode **197.3 t/s**(`Q4_US` 대비 +33.5%)를 기록했습니다.
-- **전력 및 발열 안정성:** 벤치마크 전 구간 평균 전력 **237.8 W**(피크 247.2 W), 피크 온도 **73 °C**, 피크 VRAM **22,374 MiB**로 안정 완주했습니다.
+### 3개 모델 양자화별 속도 매트릭스 (`ampere-turbo @ 4d2408ea`, 245 W)
+
+| 모델 / 모드 | 단문 평균 | 16K PP / Dec | 32K PP / Dec | 64K PP / Dec | 120K PP / Dec | 240K PP / Dec | 240K TTFT | Vision OCR | 피크 VRAM / 로드 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`INT4-Q4_K` (W4A4)** | 178.6 t/s | **2,597.6** / **274.1** | **2,411.2** / **276.7** | **2,089.2** / 264.5 | **1,699.7** / 245.2 | **1,190.0** / 210.6 | **202.5 초** | **4/4 (2.06 초)** | 22,815 MiB / 14.81 초 |
+| **`INT4-Q4_K` (W4A8)** | **179.4 t/s** | 1,928.4 / 258.0 | 1,813.3 / 250.2 | 1,594.0 / **286.4** | 1,337.3 / **269.6** | 1,008.8 / 179.7 | 238.7 초 | 4/4 (2.37 초) | 22,811 MiB / 13.39 초 |
+| **`UD-Q4_K_XL` (W4A4)** | 165.4 t/s | 2,547.9 / 269.5 | 2,325.6 / 260.7 | 2,037.3 / 227.3 | 1,649.0 / 266.5 | 1,032.2 / 185.0 | 233.4 초 | 4/4 (2.15 초) | 22,977 MiB / 28.82 초 |
+| **`UD-Q4_K_XL` (W4A8)** | 177.0 t/s | 1,905.8 / 255.4 | 1,788.0 / 236.0 | 1,612.2 / 283.7 | 1,376.4 / 230.1 | 1,030.3 / **216.1** | 233.8 초 | 4/4 (2.63 초) | 22,959 MiB / **13.29 초** |
+| **`GSQ-RCO-IQ3_XXS` (IQ3_U4 v2)** | 116.2 t/s | 1,238.3 / 233.3 | 1,173.5 / 209.5 | 1,079.6 / 204.9 | 982.5 / 164.9 | 773.3 / 164.3 | 311.5 초 | 4/4 (2.81 초) | **21,921 MiB** / 18.49 초 |
+
+### 단문 5종 워크로드 세부 속도 (`tok/s`, `temp=0.0`, `seed=42`)
+
+| 모델 / 모드 | 한국어 대화 | Python 코드 | 구조화 JSON | 영문 산문 | 한국어 추론 | 단문 평균 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`INT4-Q4_K` (W4A4)** | **95.7** | **191.1** | 286.4 | 156.6 | 163.2 | 178.6 |
+| **`INT4-Q4_K` (W4A8)** | 91.5 | 184.2 | **289.1** | 156.9 | 175.2 | **179.4** |
+| **`UD-Q4_K_XL` (W4A4)** | 94.5 | 168.6 | 278.7 | 122.0 | 163.4 | 165.4 |
+| **`UD-Q4_K_XL` (W4A8)** | 92.9 | 175.0 | 281.0 | **159.5** | **176.5** | 177.0 |
+| **`GSQ-RCO-IQ3_XXS` (IQ3_U4 v2)** | 65.6 | 125.5 | 186.7 | 83.2 | 120.1 | 116.2 |
+
+- **최고 프리필 속도 (`W4A4`):** `INT4-Q4_K (W4A4)`가 16K(**2,597.6 t/s**)부터 240K(**1,190.0 t/s**, TTFT **202.5초**)까지 전 구간 1위를 기록했으며, `INT4-Q4_K (W4A8)` 대비 16K **+34.7%**, 240K **+18.0%** 빠릅니다.
+- **정밀도·속도 균형점 (`W4A8`):** `W4A8`은 `W4A4` 대비 활성화 양자화 노이즈 분산을 ~329배 낮추면서도(256개 블록, `qmax=127`) 16K **1,905.8~1,928.4 t/s**, 240K **1,008.8~1,030.3 t/s**, 단문 평균 **177.0~179.4 t/s**를 유지합니다.
+- **`INT4-Q4_K` / `UD-Q4_K_XL` vs. `GSQ-RCO-IQ3_XXS`:** 4비트 Tensor Core 모델(`Q4_U` / `Q4_US`) 2종이 `GSQ-RCO-IQ3_XXS`(`IQ3_U4 v2`) 대비 디코드 약 **1.5배**, 프리필 **1.3–2.1배** 빠릅니다. v2 커널 최적화(인레지스터 INT8 스케일 폴딩, LDC-free FP32 역수 ALU, `Q80_U4` 리팩, 단일 그리드 이기종 디스패치, `NT=2, NW=3` 프리로드, `IQ3X_U4` `NT=1, NW=3`, 인터리브드 공유 활성화 SwiGLU)로 `GSQ-RCO-IQ3_XXS`는 단문 평균 **116.2 t/s(v1 대비 +16.4% / 스톡 대비 +30.3%)**, 16K 프리필 **1,238.3 t/s(v1 대비 +11.6% / 스톡 대비 +18.4%)**, 16K 디코드 **233.3 t/s(v1 대비 +33.2%)**, 240K 디코드 **164.3 t/s(v1 대비 +14.9% / 스톡 대비 +43.9%)**, Vision OCR **4/4 (2.81초, v1 대비 -0.37초)**를 달성했습니다(피크 VRAM **21,921 MiB**, 스톡 대비 **-840 MiB** / v1 대비 모델 증분 +24 MiB).
+- **정확도 및 발열 안정성:** 5개 구성 전부가 Cold-Prefix NIAH **5/5(총 25/25)** 및 Vision OCR **4/4**를 통과했으며, 평균 **234–240 W** · 피크 **74 °C**로 안정 완주했습니다. 128토큰 KV-cached teacher-forced 검증(공통 타깃 118/128)에서 `IQ3_U4 v2` (`LLAMA_IQ3_FOLD=1`)는 스톡(`LLAMA_IQ3_U4=0`) 대비 `ΔPPL = +0.02409` (`+0.377%`), Top-1 일치율 **96.88%** (`124/128`)를 기록했습니다.
 
 ---
 
 ## 아키텍처 및 패치 스택
 
-엔진 변경 사항은 모두 `patches/`에 있으며, 고정된 `llama.cpp` 커밋 `e922afc6eaafefa3aafe1ef5a806643171b46841` 위에 순서대로 적용됩니다([`versions.env`](versions.env) 참고).
+엔진 변경 사항은 모두 `patches/`에 있으며, 고정된 `llama.cpp` 커밋 `4d2408eae12dd2c937c6ee5d3325f2fcbcd9b009` 위에 순서대로 적용됩니다([`versions.env`](versions.env) 참고).
 
 | 순서 | 패치 파일 | 역할 |
 | --- | --- | --- |
@@ -75,6 +91,9 @@
 | 2 | `patches/glimmer-w8-attn.patch` | 장문 컨텍스트용 선택적 `W=8` 어텐션 스케줄링 (`GLIMMER_ATTN_W8=1`) |
 | 3 | `patches/q4-us.patch` | `GGML_TYPE_Q4_US` (`UD-Q4_K_XL` / `Q4_K_M`, 134 B/block) 및 DFlash-2·노름 퓨전 |
 | 4 | `patches/ampere-prefill.patch` | Amperite에서 이식한 `sm_86` 공유 메모리 타일링 W4A4/W4A8 프리필 GEMM (256스레드 블록당 `128 × 64`, Q+K+V 및 SwiGLU 퓨전) |
+| 5 | `patches/prism-explicit-post.patch` | 회전 양자화 모델용 `explicit-post` Hadamard 부호 모드 지원 |
+| 6 | `patches/t2-ternary-sm86.patch` | `sm_86`용 선택적 `GGML_TYPE_T2` (`T2G128_F16S`) 무손실 `TQ1_0` 삼진 리팩 |
+| 7 | `patches/iq3-u4.patch` | 11모드 `GSQ-RCO-IQ3_XXS` 전용 엔진 v2 (`IQ3_U4` + IQ 모델 한정 `Q80_U4`, 단일 그리드 이기종 디스패치, `SwiGLU -> iq8` 퓨전, per-256 인레지스터 INT8 스케일 폴딩, LDC-free FP32 역수 ALU 및 `__ldg` LUT, `NT=2, NW=3` 프리로드, `IQ3X_U4` `NT=1, NW=3`, 인터리브드 공유 활성화 SwiGLU, `IQ4X_U4` DFlash-2 shortlist, `smallops` 퓨전) |
 
 ---
 
@@ -97,6 +116,9 @@ git apply ..\patches\glimmer-turbo.patch
 git apply ..\patches\glimmer-w8-attn.patch
 git apply ..\patches\q4-us.patch
 git apply ..\patches\ampere-prefill.patch
+git apply ..\patches\prism-explicit-post.patch
+git apply ..\patches\t2-ternary-sm86.patch
+git apply ..\patches\iq3-u4.patch
 cd ..
 ```
 
@@ -116,6 +138,10 @@ GGUF 모델, DFlash-2 드래프터, 선택 사항인 비전 프로젝터(`mmproj
 - **Meta 공식 `INT4-Q4_K` 프리셋 (`int4`)** — Hugging Face 저장소 `meta-models/Muse-Glimmer-1.5-30B-GGUF` (SHA256 체크섬은 [`versions.env`](versions.env) 참고):
   - `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
   - `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+- **ISTA-DASLab `GSQ-RCO-IQ3_XXS` 프리셋 (`iq3_xxs`)**:
+  - `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf`
+  - `dflash-Muse-Glimmer-1.5-30B-GSQ-Q4_K.gguf`
+  - `mmproj-Muse-Glimmer-1.5-30B-GSQ-Q8_0.gguf` *(비전/비디오 사용 시)*
 
 ### 4. 설정 및 실행
 예시 설정 파일을 복사한 뒤 모델 경로를 환경에 맞게 수정하고 실행합니다.
@@ -160,8 +186,29 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `CTX` | `262144` | 컨텍스트 길이 (`q8_0` KV 캐시) |
 | `SPEC_TREE_N` / `SPEC_TREE_GROW` | `32` / `0.01,0.25,0.5` | DFlash-2 적응형 투기적 드래프트 트리 크기 및 확장 임계값 |
 | `GGML_CUDA_U4_PREFETCH` | `2048` | 디코드 시 L2 가중치 프리페치 예산 (KiB) |
+| `LLAMA_IQ3_FOLD` | `1` | `IQ3_U4` v2 인레지스터 INT8 스케일 폴딩 (`1` = v2 기본 고속 경로, `0` = Phase 1 무손실 폴백) |
+| `LLAMA_IQ3_DEC_P256` | `1` | `IQ3_U4` v2 per-256 폴딩 디코드 경로 (`LLAMA_IQ3_FOLD=1` 필요) |
 | `GLIMMER_ATTN_W8` | `0` | `1` 설정 시 장문용 `W=8` FlashAttention 스케줄링 활성화 |
 | `MODELS` / `MMPROJ_DIR` | `./models` / `./mmproj` | `run.bat`에서 사용할 모델 및 비전 프로젝터 폴더 경로 지정 |
+| `VIDEO_FPS` | `2.0` | 비디오 프레임 샘플링 주기(`--video-fps`); `video_url`, `input_video`, Anthropic `video`, 로컬 경로(루프백 전용) 지원 |
+| `LLAMA_ARG_VIDEO_FFMPEG_DIR` / `VIDEO_FFMPEG_DIR` | *(자동 감지)* | `ffmpeg` 및 `ffprobe`가 모두 들어 있는 폴더 경로 (미지정 시 `PATH` 자동 탐색) |
+
+### 비디오 입력
+
+`mmproj_file`이 설정되어 있고 `ffmpeg`/`ffprobe`가 감지되면 Muse Glimmer 1.5 네이티브 비디오 입력(`MTMD_VIDEO=ON`, temporal patch `2`)이 자동으로 활성화됩니다. 프록시(`serve/server.py`)는 OpenAI `video_url`, `input_video`, Anthropic `video` (`base64` / `url`), 루프백 클라이언트의 로컬 비디오 경로를 자동 정규화하며 `/api-monitor`에는 base64 원본 대신 용량 요약만 표시합니다:
+
+```json
+{
+  "model": "muse-glimmer-1.5-ampere-turbo-ud",
+  "messages": [{
+    "role": "user",
+    "content": [
+      { "type": "video_url", "video_url": { "url": "data:video/mp4;base64,..." } },
+      { "type": "text", "text": "이 영상에서 어떤 일이 일어나는지 설명해줘." }
+    ]
+  }]
+}
+```
 
 ---
 
@@ -169,13 +216,19 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 ```text
 ampere-turbo/
-├── llama.cpp/                   # ggml-org/llama.cpp @ e922afc 고정 Git 서브모듈
+├── llama.cpp/                   # ggml-org/llama.cpp @ 4d2408ea 고정 Git 서브모듈
 ├── .gitmodules                  # 서브모듈 설정 (로컬 패치용 ignore = dirty)
+├── assets/
+│   ├── bench-overview.png       # 8개 구성 종합 벤치마크 차트 (245 W)
+│   └── bench-rankings.png       # 워크로드·프리필 순위별 차트 (245 W)
 ├── patches/
 │   ├── glimmer-turbo.patch      # Q4_U INT4 Tensor Core 디코드 + DFlash-2 + smallops
 │   ├── glimmer-w8-attn.patch    # 선택적 W=8 장문 어텐션 패치
 │   ├── q4-us.patch              # Q4_US (UD-Q4_K_XL / Q4_K_M) 지원
-│   └── ampere-prefill.patch     # Amperite 이식 sm_86 W4A4/W4A8 타일링 프리필 GEMM
+│   ├── ampere-prefill.patch     # Amperite 이식 sm_86 W4A4/W4A8 타일링 프리필 GEMM
+│   ├── prism-explicit-post.patch # explicit-post Hadamard 부호 모드
+│   ├── t2-ternary-sm86.patch    # sm_86용 선택적 GGML_TYPE_T2 삼진 리팩
+│   └── iq3-u4.patch             # GSQ-RCO-IQ3_XXS용 IQ3_U4 리팩 및 mmq-few 튜닝
 ├── serve/
 │   ├── server.py                # 무의존성 웹 대시보드 및 OpenAI 프록시 서버
 │   └── web/                     # Basalt 기반 콘솔 UI, 다국어(i18n), marked.js, Geist 폰트
