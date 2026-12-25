@@ -62,7 +62,7 @@
 | **`INT4-Q4_K` (W4A8)** | **179.4 t/s** | 1,928.4 / 258.0 | 1,813.3 / 250.2 | 1,594.0 / **286.4** | 1,337.3 / **269.6** | 1,008.8 / 179.7 | 238.7 초 | 4/4 (2.37 초) | 22,811 MiB / 13.39 초 |
 | **`UD-Q4_K_XL` (W4A4)** | 165.4 t/s | 2,547.9 / 269.5 | 2,325.6 / 260.7 | 2,037.3 / 227.3 | 1,649.0 / 266.5 | 1,032.2 / 185.0 | 233.4 초 | 4/4 (2.15 초) | 22,977 MiB / 28.82 초 |
 | **`UD-Q4_K_XL` (W4A8)** | 177.0 t/s | 1,905.8 / 255.4 | 1,788.0 / 236.0 | 1,612.2 / 283.7 | 1,376.4 / 230.1 | 1,030.3 / **216.1** | 233.8 초 | 4/4 (2.63 초) | 22,959 MiB / **13.29 초** |
-| **`GSQ-RCO-IQ3_XXS` (IQ3_U4 v2)** | 116.2 t/s | 1,238.3 / 233.3 | 1,173.5 / 209.5 | 1,079.6 / 204.9 | 982.5 / 164.9 | 773.3 / 164.3 | 311.5 초 | 4/4 (2.81 초) | **21,921 MiB** / 18.49 초 |
+| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 121.0 t/s | 1,728.5 / 240.5 | 1,646.9 / 195.5 | 1,493.3 / 244.4 | 1,285.6 / 221.2 | 976.2 / 209.7 | 246.9 초 | 4/4 (2.56 초) | **22,084 MiB** / 14.36 초 |
 
 ### 단문 5종 워크로드 세부 속도 (`tok/s`, `temp=0.0`, `seed=42`)
 
@@ -72,12 +72,12 @@
 | **`INT4-Q4_K` (W4A8)** | 91.5 | 184.2 | **289.1** | 156.9 | 175.2 | **179.4** |
 | **`UD-Q4_K_XL` (W4A4)** | 94.5 | 168.6 | 278.7 | 122.0 | 163.4 | 165.4 |
 | **`UD-Q4_K_XL` (W4A8)** | 92.9 | 175.0 | 281.0 | **159.5** | **176.5** | 177.0 |
-| **`GSQ-RCO-IQ3_XXS` (IQ3_U4 v2)** | 65.6 | 125.5 | 186.7 | 83.2 | 120.1 | 116.2 |
+| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 68.1 | 134.6 | 200.1 | 85.2 | 117.2 | 121.0 |
 
 - **최고 프리필 속도 (`W4A4`):** `INT4-Q4_K (W4A4)`가 16K(**2,597.6 t/s**)부터 240K(**1,190.0 t/s**, TTFT **202.5초**)까지 전 구간 1위를 기록했으며, `INT4-Q4_K (W4A8)` 대비 16K **+34.7%**, 240K **+18.0%** 빠릅니다.
-- **정밀도·속도 균형점 (`W4A8`):** `W4A8`은 `W4A4` 대비 활성화 양자화 노이즈 분산을 ~329배 낮추면서도(256개 블록, `qmax=127`) 16K **1,905.8~1,928.4 t/s**, 240K **1,008.8~1,030.3 t/s**, 단문 평균 **177.0~179.4 t/s**를 유지합니다.
-- **`INT4-Q4_K` / `UD-Q4_K_XL` vs. `GSQ-RCO-IQ3_XXS`:** 4비트 Tensor Core 모델(`Q4_U` / `Q4_US`) 2종이 `GSQ-RCO-IQ3_XXS`(`IQ3_U4 v2`) 대비 디코드 약 **1.5배**, 프리필 **1.3–2.1배** 빠릅니다. v2 커널 최적화(인레지스터 INT8 스케일 폴딩, LDC-free FP32 역수 ALU, `Q80_U4` 리팩, 단일 그리드 이기종 디스패치, `NT=2, NW=3` 프리로드, `IQ3X_U4` `NT=1, NW=3`, 인터리브드 공유 활성화 SwiGLU)로 `GSQ-RCO-IQ3_XXS`는 단문 평균 **116.2 t/s(v1 대비 +16.4% / 스톡 대비 +30.3%)**, 16K 프리필 **1,238.3 t/s(v1 대비 +11.6% / 스톡 대비 +18.4%)**, 16K 디코드 **233.3 t/s(v1 대비 +33.2%)**, 240K 디코드 **164.3 t/s(v1 대비 +14.9% / 스톡 대비 +43.9%)**, Vision OCR **4/4 (2.81초, v1 대비 -0.37초)**를 달성했습니다(피크 VRAM **21,921 MiB**, 스톡 대비 **-840 MiB** / v1 대비 모델 증분 +24 MiB).
-- **정확도 및 발열 안정성:** 5개 구성 전부가 Cold-Prefix NIAH **5/5(총 25/25)** 및 Vision OCR **4/4**를 통과했으며, 평균 **234–240 W** · 피크 **74 °C**로 안정 완주했습니다. 128토큰 KV-cached teacher-forced 검증(공통 타깃 118/128)에서 `IQ3_U4 v2` (`LLAMA_IQ3_FOLD=1`)는 스톡(`LLAMA_IQ3_U4=0`) 대비 `ΔPPL = +0.02409` (`+0.377%`), Top-1 일치율 **96.88%** (`124/128`)를 기록했습니다.
+- **정밀도·속도 균형점 (`W4A8`):** `W4A8`은 `W4A4` 대비 활성화 양자화 노이즈 분산을 약 329배 낮추면서도(256개 블록, `qmax=127`) 16K **1,905.8–1,928.4 t/s**, 240K **1,008.8–1,030.3 t/s**, 단문 평균 **177.0–179.4 t/s**를 유지합니다.
+- **`INT4-Q4_K` / `UD-Q4_K_XL` vs. `GSQ-RCO-IQ3_XXS`:** 단문 디코드는 4비트 Tensor Core 모델(`Q4_U` / `Q4_US`) 2종이 여전히 약 **1.5배** 앞서지만, `GSQ-RCO-IQ3_XXS (W4A8)`(1-shot `IQ3_U4 -> Q4_U` 풀 언팩 + SwiGLU 퓨전 + 기본 `AMPERE_SPARSE_DECODE=160`)는 16K 프리필 **1,728.5 t/s(v2 `W8A8` 대비 +39.6%, `INT4-Q4_K W4A8`의 약 90%)**, 240K 프리필 **976.2 t/s(+26.2%, 240K TTFT `311.5초 -> 246.9초`로 64.6초 단축, `INT4-Q4_K W4A8`의 약 97%)**까지 격차를 크게 좁혔습니다. 단문 평균 **121.0 t/s(v2 `W8A8` 대비 +4.1% / 스톡 대비 +35.7%)**, 240K 디코드 **209.7 t/s(v2 `W8A8` 대비 +27.6%)**, Vision OCR **4/4 (2.56초, -0.25초)**를 기록했으며, 디스크 용량 **11.76 GB** 및 최저 피크 VRAM(**22,084 MiB**, 로드 `14.36초`)을 유지합니다.
+- **정확도 및 발열 안정성:** 5개 구성 전부가 Cold-Prefix NIAH **5/5(총 25/25)** 및 Vision OCR **4/4(총 20/20)**를 통과했으며, 평균 **234–240 W** · 피크 **73–74 °C**로 안정 완주했습니다. 128토큰 KV-cached teacher-forced 검증(스톡 `5.87729`, 공통 타깃 116/128)에서 `IQ3_XXS W4A8`은 `ΔPPL = +0.05931`, Top-1 일치율 **93.0%** (`119/128`), 기존 `W8A8` (`BITS=0`)은 `ΔPPL = +0.01280`, Top-1 **96.9%** (`124/128`)를 기록했습니다.
 
 ---
 
@@ -93,7 +93,8 @@
 | 4 | `patches/ampere-prefill.patch` | Amperite에서 이식한 `sm_86` 공유 메모리 타일링 W4A4/W4A8 프리필 GEMM (256스레드 블록당 `128 × 64`, Q+K+V 및 SwiGLU 퓨전) |
 | 5 | `patches/prism-explicit-post.patch` | 회전 양자화 모델용 `explicit-post` Hadamard 부호 모드 지원 |
 | 6 | `patches/t2-ternary-sm86.patch` | `sm_86`용 선택적 `GGML_TYPE_T2` (`T2G128_F16S`) 무손실 `TQ1_0` 삼진 리팩 |
-| 7 | `patches/iq3-u4.patch` | 11모드 `GSQ-RCO-IQ3_XXS` 전용 엔진 v2 (`IQ3_U4` + IQ 모델 한정 `Q80_U4`, 단일 그리드 이기종 디스패치, `SwiGLU -> iq8` 퓨전, per-256 인레지스터 INT8 스케일 폴딩, LDC-free FP32 역수 ALU 및 `__ldg` LUT, `NT=2, NW=3` 프리로드, `IQ3X_U4` `NT=1, NW=3`, 인터리브드 공유 활성화 SwiGLU, `IQ4X_U4` DFlash-2 shortlist, `smallops` 퓨전) |
+| 7 | `patches/iq3-u4.patch` | 11모드 `GSQ-RCO-IQ3_XXS` 엔진 v2+(디코드 커널, per-256 인레지스터 INT8 스케일 폴딩, LDC-free FP32 역수 ALU, `Q80_U4`, `IQ4X_U4` shortlist, `smallops` 퓨전) 및 1-shot `IQ3_U4 -> Q4_U` (136 B/256) 임시 풀 언팩 기반 568 TOPS `m16n8k64.s4` 프리필 GEMM + SwiGLU 퓨전 (`AMPERE_IQ3_PREFILL_BITS=4\|8\|0`, 기본값 `4`) |
+| 8 | `patches/ampere-longctx.patch` | `NoPE + SWA` 동적 Block-KV 캐시 재조립(`AMPERE_BLOCK_KV=1`) 및 `smallops` 내장 `O(1)` 근사 스파스 글로벌 어텐션(`AMPERE_SPARSE_DECODE=160`, `AMPERE_SPARSE_PREFILL=0`) |
 
 ---
 
@@ -119,6 +120,7 @@ git apply ..\patches\ampere-prefill.patch
 git apply ..\patches\prism-explicit-post.patch
 git apply ..\patches\t2-ternary-sm86.patch
 git apply ..\patches\iq3-u4.patch
+git apply ..\patches\ampere-longctx.patch
 cd ..
 ```
 
@@ -188,6 +190,12 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `GGML_CUDA_U4_PREFETCH` | `2048` | 디코드 시 L2 가중치 프리페치 예산 (KiB) |
 | `LLAMA_IQ3_FOLD` | `1` | `IQ3_U4` v2 인레지스터 INT8 스케일 폴딩 (`1` = v2 기본 고속 경로, `0` = Phase 1 무손실 폴백) |
 | `LLAMA_IQ3_DEC_P256` | `1` | `IQ3_U4` v2 per-256 폴딩 디코드 경로 (`LLAMA_IQ3_FOLD=1` 필요) |
+| `AMPERE_IQ3_PREFILL_BITS` | `4` | `IQ3_XXS` 프리필 모드: `4` (`W4A4` + SwiGLU, 568 TOPS), `8` (`W4A8` + SwiGLU, 284 TOPS), `0` (기존 `W8A8` `s8`) |
+| `AMPERE_IQ3_PREFILL_MIN_N` | `64` | `IQ3_XXS` 타일링 `s4` 프리필 활성화 최소 토큰 수 `ncol` |
+| `AMPERE_BLOCK_KV` | `1` | `NoPE + SWA` 동적 Block-KV 캐시 재조립 (`4,096` 토큰 블록, 호스트 RAM LRU `8 GiB`) |
+| `AMPERE_SPARSE_DECODE` | `160` | 디코드 시 `O(1)` 근사 스파스 글로벌 어텐션 블록 예산 (`0` = Dense) |
+| `AMPERE_SPARSE_PREFILL` | `0` | 프리필 시 `O(1)` 근사 스파스 글로벌 어텐션 블록 예산 (선택 활성, 예: `64`) |
+| `AMPERE_SPARSE_MIN_KV` | `24576` | 스파스 어텐션 활성화 최소 KV 길이 (미만 구간은 100% Dense) |
 | `GLIMMER_ATTN_W8` | `0` | `1` 설정 시 장문용 `W=8` FlashAttention 스케줄링 활성화 |
 | `MODELS` / `MMPROJ_DIR` | `./models` / `./mmproj` | `run.bat`에서 사용할 모델 및 비전 프로젝터 폴더 경로 지정 |
 | `VIDEO_FPS` | `2.0` | 비디오 프레임 샘플링 주기(`--video-fps`); `video_url`, `input_video`, Anthropic `video`, 로컬 경로(루프백 전용) 지원 |
@@ -212,6 +220,59 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 ---
 
+## 장문 컨텍스트 최적화 (`patches/ampere-longctx.patch`)
+
+`DS_SM86` 설계를 참고하여 `Q8_0` KV 캐시(`DKQ=128, DV=128, GQA 16:1`)를 사용하는 `NoPE + SWA` 하이브리드 모델용 장문 최적화를 적용했습니다.
+
+1. **동적 Block-KV 캐시 재조립 (`AMPERE_BLOCK_KV`, 기본값 `1`):**
+   - 위치 독립적인 Global NoPE KV 블록(`4,096` 토큰, `27.62 MiB/block`, 호스트 RAM LRU 상한 `8 GiB`, `4,096` 토큰 이상 프롬프트 완료 전까지 점유 `0 B`)을 저장합니다.
+   - 문서 순서 변경이나 시스템 프롬프트 수정 등 접두사 미스 상황에서도 64토큰 롤링 앵커 인덱스와 전체 토큰 일치 검증으로 블록을 재조립하며, 마지막 `max(n_swa, 2048)` 토큰 이상은 기존 프리필 경로로 처리해 SWA 및 DFlash-2 상태를 정확히 채웁니다.
+   - `Muse-Glimmer-1.5-30B-INT4-Q4_K`(`-c 98304`, DFlash-2 활성) 실측 결과:
+     - Cold `A+B+C` (57,868 tok): `28.98 s -> 28.93 s` (`extract=79.0 ms`, 오버헤드 `0.27%`), `3/3` 회상, 출력 완전 일치.
+     - 순서 변경 `C+A+B` (LCP=0): `29.04 s -> 5.32 s` (**`5.46x`**, 블록 정렬 시 `9.48x`), `3/3` 회상, 출력 완전 일치.
+     - 시스템 프롬프트 수정 + `B+C` (LCP=0): `17.51 s -> 3.52 s` (**`4.98x`**, 블록 정렬 시 `5.97x`), `2/2` 회상, 출력 완전 일치.
+2. **`O(1)` 근사 스파스 글로벌 어텐션 (`AMPERE_SPARSE_DECODE`, 기본값 `160` / `AMPERE_SPARSE_PREFILL`, 기본값 `0`, 선택 활성 `64`):**
+   - `smallops.cu` / `smallops-fattn.cuh` 내부에 직접 통합하여 `m16n8k32.s8` / `m16n8k16.f16` Tensor Core, `cp.async`, Hadamard V 회전, sigmoid 게이트, `Q4_U`/`IQ3_U4` `out_proj` 퓨전을 그대로 유지합니다.
+   - SWA 레이어와 `AMPERE_SPARSE_MIN_KV`(기본값 `24576`) 미만 컨텍스트는 자동으로 제외되어 24K 미만에서는 기존 Dense 경로와 동일하게 동작합니다.
+   - CUDA Graph 안전한 증분 `k_mean`/`k_rad` 바운즈(64토큰 블록), 싱크 `[0..4)`, 최근 32블록 고정, 2패스 히스토그램 및 인접 블록(`±1`) 확장, 헤드별 라운드 로빈 선택을 사용합니다.
+   - `AMPERE_SPARSE_PREFILL`은 복잡한 다중 교차참조 프롬프트의 안전성을 위해 기본값 `0`으로 유지하며, `AMPERE_SPARSE_PREFILL=64` 설정 시 64K–224K 구간에서 거의 일정한 `O(1)` 프리필 속도를 얻을 수 있습니다.
+
+| 모델 | 컨텍스트 | Dense (`d0_p0`) PP / Dec | Sparse Dec (`d160_p0`) PP / Dec | Sparse Both (`d160_p64`) PP / Dec | NIAH / SP3 (64K, 120K) |
+|---|---|---|---|---|---|
+| `GSQ-RCO-IQ3_XXS` | 64K | 1,099.1 / 79.2 | 1,134.5 / 82.1 | **1,295.2 / 98.0** (+17.8% / +23.7%) | 4/4 / 3/3, 3/3 |
+| `GSQ-RCO-IQ3_XXS` | 120K | 976.4 / 72.0 | 1,003.0 / 92.2 (+28.1%) | **1,298.7 / 106.5** (+33.0% / +47.9%) | 4/4 / 3/3, 3/3 |
+| `GSQ-RCO-IQ3_XXS` | 224K | 796.5 / 57.4 | 835.1 / **94.1** (+63.9%) | **1,290.7** / 86.6 (+62.0% / +50.9%) | 4/4 / 3/3, 3/3 |
+| `INT4-Q4_K` | 64K | 2,054.9 / 128.4 | 2,063.8 / 130.0 | **2,502.4 / 131.8** (+21.8% / +2.6%) | 3/3 / 3/3, 3/3 |
+| `INT4-Q4_K` | 120K | 1,664.8 / 98.6 | 1,668.8 / 111.2 (+12.8%) | **2,521.4 / 130.7** (+51.5% / +32.6%) | 3/3 / 3/3, 3/3 |
+
+---
+
+## `GSQ-RCO-IQ3_XXS` 568 TOPS 프리필 및 SwiGLU 퓨전 (`AMPERE_IQ3_PREFILL_BITS`)
+
+<p align="center">
+  <img src="assets/bench-iq3-longctx.png" alt="GSQ-RCO-IQ3_XXS 568 TOPS Prefill and Long-Context Acceleration" width="900">
+</p>
+
+프리필(`ncol >= AMPERE_IQ3_PREFILL_MIN_N`, 기본값 `64`, LoRA 미사용)에서 압축 가중치(모드 0–9)를 매트릭스당 **1회** 임시 `ctx.pool()` 스크래치에 `Q4_U` A-fragment 포맷(`136 B / 256` 원소, 영구 가중치 VRAM 증가 `0 MiB`)으로 언팩한 뒤, 단일 통합 `mma.sync.aligned.m16n8k64.s4` GEMM(`iq3u4_q4u_prefill_kernel<P, swiglu>`, 총 4개 커널 인스턴스, 18개 커널 전부 `STACK:0 LOCAL:0`)으로 `gate + up + SiLU`를 퓨전 실행합니다. 디코드 커널과 `MODE 10`(`Q8_0` `attn_k`/`attn_v`)은 기존 무손실 경로를 그대로 유지합니다.
+
+- `AMPERE_IQ3_PREFILL_BITS=4` (기본값): `W4A4` (`P=1`, 568 TOPS 피크, 최고 프리필 속도)
+- `AMPERE_IQ3_PREFILL_BITS=8`: `W4A8` (`P=2`, 284 TOPS 피크, 높은 활성화 정밀도)
+- `AMPERE_IQ3_PREFILL_BITS=0`: 기존 `W8A8` `m16n8k32.s8` 프리필 (SwiGLU 비퓨전)
+
+RTX 3090(245 W, `ctx=245,760`, DFlash-2, `-ctk q8_0 -ctv q8_0`, `AMPERE_SPARSE_DECODE=160`) 실측 결과:
+
+| 모드 | 2K PP | 16K PP | 64K PP | 120K PP | 224K PP (TTFT) | 128토큰 PPL (스톡 `5.87729` 대비) | Top-1 | NIAH | SP3 (64K, 120K) | Vision OCR | 피크 VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BITS=0` (v2 `W8A8`) | 1,262.5 | 1,199.1 | 1,074.8 | 950.1 | 779.8 (294.23 s) | 5.89009 (+0.01280) | 96.9% | 5/5 | 3/3, 3/3 | 4/4 (2.93 s) | 18,038 MiB |
+| `BITS=8` (`W4A8` + SwiGLU) | 1,680.0 | 1,681.5 | 1,456.5 | 1,248.2 | 950.5 (241.40 s) | 5.93660 (+0.05931) | 93.0% | 5/5 | 3/3, 3/3 | 4/4 (2.72 s) | 18,201 MiB |
+| **`BITS=4` (`W4A4` + SwiGLU)** | **2,161.8** | **2,136.0** | **1,684.4** | **1,384.4** | **1,081.0** (212.26 s) | 6.11092 (+0.23363) | 85.2% | **5/5** | **3/3, 3/3** | **4/4 (2.48 s)** | 18,238 MiB |
+| `BITS=8` + `SP64` | — | — | 1,678.6 | 1,683.8 | 1,666.7 (137.66 s) | — | — | 3/3 | 3/3, 3/3 | — | 18,202 MiB |
+| **`BITS=4` + `SP64`** | — | — | **2,197.7** | **2,208.5** | **2,176.3** (105.43 s) | — | — | **3/3** | **3/3, 3/3** | — | 18,183 MiB |
+
+`INT4-Q4_K` 비회귀 점검: `16K PP = 2,315.2 t/s`, `Dec = 215.7 t/s`, `NIAH = True`.
+
+---
+
 ## 저장소 구조
 
 ```text
@@ -219,8 +280,9 @@ ampere-turbo/
 ├── llama.cpp/                   # ggml-org/llama.cpp @ 4d2408ea 고정 Git 서브모듈
 ├── .gitmodules                  # 서브모듈 설정 (로컬 패치용 ignore = dirty)
 ├── assets/
-│   ├── bench-overview.png       # 8개 구성 종합 벤치마크 차트 (245 W)
-│   └── bench-rankings.png       # 워크로드·프리필 순위별 차트 (245 W)
+│   ├── bench-overview.png       # 5개 구성 종합 벤치마크 차트 (245 W)
+│   ├── bench-rankings.png       # 워크로드·프리필 순위별 차트 (245 W)
+│   └── bench-iq3-longctx.png    # IQ3_XXS 568 TOPS 프리필·스파스 어텐션·Block-KV 차트
 ├── patches/
 │   ├── glimmer-turbo.patch      # Q4_U INT4 Tensor Core 디코드 + DFlash-2 + smallops
 │   ├── glimmer-w8-attn.patch    # 선택적 W=8 장문 어텐션 패치
@@ -228,7 +290,8 @@ ampere-turbo/
 │   ├── ampere-prefill.patch     # Amperite 이식 sm_86 W4A4/W4A8 타일링 프리필 GEMM
 │   ├── prism-explicit-post.patch # explicit-post Hadamard 부호 모드
 │   ├── t2-ternary-sm86.patch    # sm_86용 선택적 GGML_TYPE_T2 삼진 리팩
-│   └── iq3-u4.patch             # GSQ-RCO-IQ3_XXS용 IQ3_U4 리팩 및 mmq-few 튜닝
+│   ├── iq3-u4.patch             # GSQ-RCO-IQ3_XXS용 IQ3_U4 v2 + 568 TOPS 프리필 및 SwiGLU 퓨전
+│   └── ampere-longctx.patch     # NoPE+SWA Block-KV 재조립 및 Q8_0 스파스 어텐션
 ├── serve/
 │   ├── server.py                # 무의존성 웹 대시보드 및 OpenAI 프록시 서버
 │   └── web/                     # Basalt 기반 콘솔 UI, 다국어(i18n), marked.js, Geist 폰트

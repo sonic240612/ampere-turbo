@@ -54,5 +54,116 @@ Close the decode and prefill gap between `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.g
 - **Non-Regression Spot-Check (`INT4-Q4_K`):** `q80_u4_log_hits=0`, `iq_u4_log_hits=0`, load `11.73 s`, VRAM `17,654 MiB` (incl. `1,344 MiB` desktop WDDM), short-5 avg `149.28 t/s` (`27.36-27.71 ms/step`, `struct_json=204.18 t/s`).
 
 ## Follow-up Work
+- `IQ3_U4 v2` milestone was committed and pushed to `origin main` as `72c1aa8`.
 - Optional future work: eliminate the minor `STK=8` spill on `iq2_u4` (`NT=2, NW=3`) and explore `m16n8k64.s4` W4A4/W4A8 prefill kernels for the remaining linear-grid modes (`IQ3_S`, `Q4K_U4`, `Q3K_U4`, `Q2K_U4`, `Q20_U4`, `IQ1S_U4`).
-- Changes are local and not yet committed or pushed (`git commit` / `git push` held pending user confirmation).
+
+---
+
+## Long-Context Optimization Milestone (`DS_SM86`-Inspired Tracks 1, 3, and 2)
+
+### Goal
+Evaluate and adopt only verified improvements from `DS_SM86` research on RTX 3090 (245 W, `sm_86`):
+- **Track 1:** `GSQ-RCO-IQ3_XXS` Dequant-to-FP16 + cuBLAS (`CUBLAS_COMPUTE_16F`) prefill.
+- **Track 3:** `NoPE + SWA` Dynamic Block-KV Cache Reassembly (`AMPERE_BLOCK_KV`).
+- **Track 2:** Long-Context `O(1)` Near-Sparse Global Attention (`AMPERE_SPARSE_DECODE` / `AMPERE_SPARSE_PREFILL`) inside `smallops.cu` / `smallops-fattn.cuh`.
+
+### Track 1 — `LLAMA_IQ3_CUBLAS_PREFILL` (DISCARDED & REVERTED)
+- A/B (`ctx=81920`, `245 W`, `IQ3_XXS`):
+  - `cb0` (fused `p256` INT32): 2K `1,225.4 t/s` (`1.77 s`) | 16K `1,228.3 t/s` (`13.43 s`) | 64K `1,047.8 t/s` (`62.66 s`) | VRAM `16,695 MiB` | NIAH `3/3`.
+  - `cb1` (FP16 cuBLAS): 2K `842.9 t/s` (`-31.2%`) | 16K `1,052.6 t/s` (`-14.3%`) | 64K `968.5 t/s` (`-7.6%`) | VRAM `17,056 MiB` (`+361 MiB`) | NIAH `3/3`.
+  - 128-step PPL: `2.59168 -> 2.59168` (`delta=0.0`, top-1 `128/128`).
+- Root cause: RTX 3090 `FP16` Tensor Core peak is half of `INT8`, and `W_f16` write/read round-trips at `ubatch=1024` (~65 GB/chunk) exceed single-read `IQ3_U4` (~11.7 GB). Reverted cleanly from `iq3u4.cu` and rebuilt.
+
+### Track 3 — `AMPERE_BLOCK_KV` (ADOPTED, DEFAULT `1`)
+- Changes: `src/llama-kv-cache.{h,cpp}` (`block_kv_info/extract/inject`, compatible with position-independent Walsh-Hadamard `n_rot_k/v`), `src/llama-ext.h`, `src/llama-context.cpp` (clears `kv_swa` on inject), `tools/server/server-context.cpp` (`server_block_kv_store` with 64-token rolling anchor, exact token check, LRU eviction, `8 GiB` host RAM budget, `4,096`-token blocks, `tail_min=max(n_swa, 2048)`).
+- A/B (`INT4-Q4_K`, `-c 98304`, DFlash-2 enabled, `/v1/chat/completions --jinja`):
+  - `cold_ABC` (57,868 tok): `bkv0 28.98 s (3/3)` vs `bkv1 28.93 s (3/3)` (`extract=79.0 ms`, `0.27%` overhead), `exact_match=True`.
+  - `reorder_CAB` (57,868 tok, LCP=0, unaligned gap `6,258`): `bkv0 29.04 s (3/3)` vs `bkv1 5.32 s (3/3, dec 307.9 t/s)` (`5.46x`; `9.48x` block-aligned raw), `exact_match=True`.
+  - `shifted_sys_BC` (38,080 tok, LCP=0, gap `698`): `bkv0 17.51 s (2/2)` vs `bkv1 3.52 s (2/2, dec 260.3 t/s)` (`4.98x`; `5.97x` block-aligned raw), `exact_match=True`.
+- Verdict: Default `AMPERE_BLOCK_KV=1` (overridable via `AMPERE_BLOCK_KV=0`).
+
+### Track 2 — `AMPERE_SPARSE_DECODE` (ADOPTED, DEFAULT `160`) & `AMPERE_SPARSE_PREFILL` (OPT-IN, DEFAULT `0`)
+- Key discovery: `Muse-Glimmer-1.5-30B` with `-ctk q8_0 -ctv q8_0` bypasses `fattn.cu` entirely and runs both prefill and decode through `smallops.cu::so_fuse_attn()`. Hooking sparse block indirection directly into `smallops-fattn.cuh` (`smallops_attn<W, SPARSE>`) preserves `m16n8k32.s8` / `m16n8k16.f16` Tensor Cores, `cp.async`, Hadamard V rotation, sigmoid gate, and `Q4_U`/`IQ3_U4` `out_proj` fusion.
+- Bug fixes verified during smoke tests:
+  - Removed `picks <= 6` cap in per-head round-robin selection.
+  - Switched global histogram selection to two-pass (`bin > thr` first, then `bin == thr`) to prevent tie starvation on repetitive filler blocks.
+  - Switched block bounds from bounding-box midpoint to arithmetic `k_mean` + `k_rad = max(kmax - mean, mean - kmin)` (fixed `SMOKE-9991` miss at `dk=160` -> `hit=True`, `150.3 -> 194.0 t/s` at 52K).
+  - Kept CUDA-Graph-safe `b_start = max(0, n_batches - 16)` during capture.
+- Resource audit (`cuobjdump --dump-resource-usage`):
+  - `ampere_sparse_select_blocks_kernel`: `REG:38 STACK:0 SHARED:2136`
+  - `ampere_sparse_screen_so_query_kernel`: `REG:48 STACK:0 SHARED:0`
+  - `ampere_kv_block_bounds_q8_0_kernel`: `REG:40 STACK:0 SHARED:0`
+  - `smallops_attn<4, true>`: `REG:255 STACK:0 SHARED:46080`
+  - `smallops_attn<8, true>`: `REG:255 STACK:0 SHARED:46080`
+- Full A/B Results (`245 W`, DFlash-2 enabled, `AMPERE_SPARSE_MIN_KV=24576`):
+  - `GSQ-RCO-IQ3_XXS` (`ctx=245,760`):
+    - Short parity: `d0_p0`, `d160_p0`, `d160_p64` all `exact_match=True`.
+    - 16K: `1,220.2 / 98.1` | `1,277.1 / 84.6` | `1,286.8 / 93.7` (all `NIAH=True`).
+    - 64K: `1,099.1 / 79.2` | `1,134.5 / 82.1` | `1,295.2 / 98.0` (`+17.8% / +23.7%`, `NIAH=True`).
+    - 120K: `976.4 / 72.0` | `1,003.0 / 92.2 (+28.1%)` | `1,298.7 / 106.5` (`+33.0% / +47.9%`, `NIAH=True`).
+    - 224K: `796.5 / 57.4` | `835.1 / 94.1 (+63.9%)` | `1,290.7 / 86.6` (`+62.0% / +50.9%`, `NIAH=True`).
+    - `SP3` (3-needle 15%/50%/85%): `3/3` at 64K and `3/3` at 120K across all 3 modes.
+    - VRAM: `17,917 MiB` -> `18,045 MiB` (`d160_p0`) / `17,998 MiB` (`d160_p64`).
+  - `INT4-Q4_K` (`ctx=131,072`):
+    - Short parity: `d0_p0`, `d160_p0`, `d160_p64` all `exact_match=True`.
+    - 16K: `2,576.0 / 146.6` | `2,587.3 / 159.9` | `2,565.0 / 138.8` (all `NIAH=True`).
+    - 64K: `2,054.9 / 128.4` | `2,063.8 / 130.0` | `2,502.4 / 131.8` (`+21.8% / +2.6%`, `NIAH=True`).
+    - 120K: `1,664.8 / 98.6` | `1,668.8 / 111.2 (+12.8%)` | `2,521.4 / 130.7` (`+51.5% / +32.6%`, `NIAH=True`).
+    - `SP3`: `3/3` at 64K and `3/3` at 120K across all 3 modes.
+    - VRAM: `18,564 MiB` -> `18,582 MiB` (`d160_p0`) / `18,592 MiB` (`d160_p64`).
+- Verdict: Default `AMPERE_SPARSE_DECODE=160`; keep `AMPERE_SPARSE_PREFILL=0` conservatively by default (opt-in `AMPERE_SPARSE_PREFILL=64` for `O(1)` long-context prefill).
+
+### Patch Export & Verification
+- Exported `patches/ampere-longctx.patch` (65,888 B, LF, 9 files) on top of the existing 7-patch stack at `4d2408eae`.
+- Verified all 8 patches apply cleanly on a temporary sparse worktree of `4d2408eae` with `NORM_LF_MISMATCH=0`.
+- Default-env startup check confirmed `[BLOCK-KV] enabled` and `[AMPERE-SPARSE] decode_topk=160, prefill_topk=0, min_kv=24576`.
+- Local Track 2/3 changes and `patches/ampere-longctx.patch` are not yet committed or pushed pending user confirmation.
+
+## `GSQ-RCO-IQ3_XXS` 568 TOPS `m16n8k64.s4` Prefill + Fused SwiGLU (`iq3-u4.patch` Update)
+
+### Objective
+Accelerate `GSQ-RCO-IQ3_XXS` prefill above `2,000 t/s` at 16K on RTX 3090 (245 W) using `mma.sync.aligned.m16n8k64.s4` (568 TOPS INT4 Tensor Core) with fused prefill SwiGLU (`gate + up + SiLU`), zero permanent extra weight VRAM, zero register spills, and preserved decode kernels.
+
+### Key Architectural Discovery
+- First prototype (in-GEMM `s4` unpacking per CTA) passed NIAH 2/2 but plateaued at `1,286.9 t/s` (`W4A4`) / `1,025.5 t/s` (`W4A8`) at 16K.
+- `cuobjdump --dump-sass` comparison against `Q4_U` (`ampere_prefill_mul_mat`) revealed two root causes:
+  1. 16x redundant weight unpacking at `-ub 1024` (`nsets=16` CTAs unpacking identical weight tiles independently).
+  2. ~12x dynamic instruction bloat per 256-elem unit (`~3,000` insts vs `~250` insts in `Q4_U`).
+
+### Implemented Solution (`ggml/src/ggml-cuda/iq3u4.cu`)
+- Replaced in-GEMM `s4` unpacking with a **1-shot `IQ3_U4 -> Q4_U` pool scratch unpack** (`iq3u4_unpack_to_q4u_kernel<MODE>`, `136 B` per 256 weights: `int4 xq[128]` A-fragments + `float2 dm = {d, mn + 8*d}`, modes 0–9, temporary `ctx.pool()` memory reused across layers, `0 MiB` permanent weight VRAM).
+- Added `iq3u4_quantize_u4_kernel<T, P>` (FP32 & BF16, reusing `u4_store<P>` from `u4-kernels.cuh`).
+- Added unified `iq3u4_q4u_prefill_kernel<P, swiglu>` (only 4 instantiations covering all modes 0–9 and 52/52 heterogeneous SwiGLU pairs; `MODE 10` `Q8_0` KV projections remain on exact `m16n8k32.s8`).
+- Env controls: `AMPERE_IQ3_PREFILL_BITS` (`4` default = `W4A4`, `8` = `W4A8`, `0` = legacy `W8A8` `s8`), `AMPERE_IQ3_PREFILL_MIN_N` (`64` default).
+
+### Verification Results
+- **Resource audit (`cuobjdump --dump-resource-usage`):** `0` spills across all 18/18 kernels (`iq3u4_q4u_prefill_kernel<1,false>` `REG:80`, `<2,false>` `REG:88`, `<1,true>` `REG:224`, `<2,true>` `REG:220`, `quantize_u4` `REG:28`, `unpack_to_q4u<0..9>` `REG:64–155`, all `STACK:0 LOCAL:0`).
+- **Speed & Accuracy A/B (`245 W`, `ctx=245,760`, DFlash-2, `-ctk q8_0 -ctv q8_0`, `AMPERE_SPARSE_DECODE=160`):**
+  - `BITS=0` (`W8A8` baseline): 2K `1,262.5` | 16K `1,199.1` | 64K `1,074.8` | 120K `950.1` | 224K `779.8` (`294.23s`) | PPL `5.89009` (`+0.01280` vs stock `5.87729`) | Top-1 `96.9%` (`124/128`) | NIAH `5/5` | SP3 `3/3, 3/3` | Vision OCR `4/4` (`2.93s`, `665.6 t/s` PP) | VRAM `18,038 MiB`.
+  - `BITS=8` (`W4A8` + SwiGLU): 2K `1,680.0` | 16K `1,681.5` (`+40.2%`) | 64K `1,456.5` (`+35.5%`) | 120K `1,248.2` (`+31.4%`) | 224K `950.5` (`241.40s`, `+21.9%`) | PPL `5.93660` (`+0.05931`) | Top-1 `93.0%` (`119/128`) | NIAH `5/5` | SP3 `3/3, 3/3` | Vision OCR `4/4` (`2.72s`, `746.1 t/s` PP) | VRAM `18,201 MiB`.
+  - `BITS=4` (`W4A4` + SwiGLU, default): 2K `2,161.8` (`+71.2%`) | 16K `2,136.0` (`+78.1%`) | 64K `1,684.4` (`+56.7%`) | 120K `1,384.4` (`+45.7%`) | 224K `1,081.0` (`212.26s`, `+38.6%`) | PPL `6.11092` (`+0.23363`) | Top-1 `85.2%` (`109/128`) | NIAH `5/5` | SP3 `3/3, 3/3` | Vision OCR `4/4` (`2.48s`, `821.9 t/s` PP) | VRAM `18,238 MiB`.
+  - `BITS=8 + AMPERE_SPARSE_PREFILL=64`: 64K `1,678.6` | 120K `1,683.8` | 224K `1,666.7` (`137.66s`, `+113.7%`) | NIAH `3/3` | SP3 `3/3, 3/3` | VRAM `18,202 MiB`.
+  - `BITS=4 + AMPERE_SPARSE_PREFILL=64`: 64K `2,197.7` | 120K `2,208.5` | 224K `2,176.3` (`105.43s`, `+179.1%`) | NIAH `3/3` | SP3 `3/3, 3/3` | VRAM `18,183 MiB`.
+- **`INT4-Q4_K` non-regression:** `16K PP = 2,315.2 t/s`, `Dec = 215.7 t/s`, `NIAH = True`.
+- **Patch export & verification:** Re-exported `patches/iq3-u4.patch` (`326,810 B`, LF, `4,235` lines in `iq3u4.cu`). Verified all 8 patches apply cleanly on a detached sparse worktree of `4d2408eae` (`FILES=80`, `NORM_LF_MISMATCH=0`).
+
+- **Full 256K `GSQ-RCO-IQ3_XXS (W4A8)` Benchmark (`ampere_turbo_iq3_w4a8_latest.json`, RTX 3090 245 W, `AMPERE_IQ3_PREFILL_BITS=8`, `AMPERE_SPARSE_PREFILL=0`, `AMPERE_BLOCK_KV=0`, default `AMPERE_SPARSE_DECODE=160`):**
+  - Load / Hardware: `load_s = 14.36 s`, `VRAM before = 1,183 MiB`, `loaded = 21,390 MiB`, `peak = 22,084 MiB`, `RAM RSS = 12.33 GiB`, `power avg = 239.1 W` (`peak = 246.7 W`), `temp peak = 73 C`.
+  - Short-5 decode avg: **`121.0 t/s`** (`+4.1%` vs v2 `W8A8` `116.2 t/s`, `+35.7%` vs stock `89.2 t/s`):
+    - `conv_ko`: `68.1 t/s` (`TTFT 0.325 s`, `draft_acc 10.2%`)
+    - `code_py`: `134.6 t/s` (`TTFT 0.279 s`, `draft_acc 26.6%`)
+    - `struct_json`: `200.1 t/s` (`TTFT 0.295 s`, `draft_acc 41.3%`, `json_valid 3/3`)
+    - `prose_en`: `85.2 t/s` (`TTFT 0.278 s`, `draft_acc 14.5%`)
+    - `thinking_ko`: `117.2 t/s` (`TTFT 0.312 s`, `draft_acc 22.3%`)
+  - Vision OCR: **`4/4`** hits in **`2.56 s`** (`-0.25 s` vs v2 `W8A8` `2.81 s`).
+  - Context ladder (Cold-Prefix NIAH **`5/5 PASS`**):
+    - 16K (`16,533` tok): PP **`1,728.5 t/s`** (`+39.6%` vs v2 `W8A8`) | Dec **`240.5 t/s`** | TTFT `9.69 s`
+    - 32K (`32,913` tok): PP **`1,646.9 t/s`** (`+40.3%`) | Dec **`195.5 t/s`** | TTFT `20.16 s`
+    - 64K (`65,699` tok): PP **`1,493.3 t/s`** (`+38.3%`) | Dec **`244.4 t/s`** | TTFT `44.28 s`
+    - 120K (`120,143` tok): PP **`1,285.6 t/s`** (`+30.8%`) | Dec **`221.2 t/s`** | TTFT `93.90 s`
+    - 240K (`240,159` tok): PP **`976.2 t/s`** (`+26.2%`) | Dec **`209.7 t/s`** (`+27.6%`) | TTFT `246.86 s` (`-64.6 s`)
+  - Note: An earlier throttled attempt (`task-1906`, caused by `chrome.exe` + `dwm.exe` 3D load) was aborted and discarded prior to this clean full-power run.
+- **Charts & Docs:** Regenerated and visually verified 5-config `assets/bench-overview.png` and `assets/bench-rankings.png` (INT4-Q4_K & UD-Q4_K_XL W4A4/W4A8 + GSQ-RCO-IQ3_XXS W4A8) alongside Sheet 3 `assets/bench-iq3-longctx.png`; updated `README.md` and `README_ko.md` with the 5-config matrix, `W4A8` results, and tuning env vars.
+
+### Follow-Up
+- Optional future work: run the full 256K `ampere_turbo_iq3_w4a4_latest` benchmark suite if adding a 6th row (`IQ3_XXS W4A4`) to the overview/rankings charts is desired later.

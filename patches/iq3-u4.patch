@@ -471,10 +471,10 @@ index eb53e09..da25b0e 100644
                  }
 diff --git a/ggml/src/ggml-cuda/iq3u4.cu b/ggml/src/ggml-cuda/iq3u4.cu
 new file mode 100644
-index 0000000..7c9cb58
+index 0000000..3c375ad
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/iq3u4.cu
-@@ -0,0 +1,3653 @@
+@@ -0,0 +1,4235 @@
 +#include "iq3u4.cuh"
 +
 +#include <cuda_bf16.h>
@@ -3317,6 +3317,577 @@ index 0000000..7c9cb58
 +}
 +
 +// ---------------------------------------------------------------------------
++// 568 TOPS Prefill: 1-Shot IQ3_U4 -> Q4_U (136 B/256) Unpack + ampere_prefill
++// ---------------------------------------------------------------------------
++// Temporary pool layout (0 MiB permanent weight VRAM, decode stays lossless on IQ3_U4):
++//   [0 .. size*128):       int4   xq[tile * nu * 128 + p * 32 + lane] (s4 = q - 8, Q4_U A-fragment)
++//   [size*128 .. size*136): float2 dm[tile * nu * 16 + row]            (x = d, y = mn + 8*d)
++//   Reconstructed weight:  w ~= d * s4 + dm.y
++
++template <typename T, int P>
++static __global__ void __launch_bounds__(256) iq3u4_quantize_u4_kernel(
++        const T * __restrict__ x,
++        const int64_t x_stride,
++        u4_act<P> * __restrict__ act,
++        const int nu,
++        const int ncg,
++        const int ncol) {
++    const int u    = blockIdx.x;
++    const int c    = blockIdx.y * 8 + threadIdx.y;
++    const int lane = threadIdx.x;
++    float v[8] = {};
++    if (c < ncol) {
++        const T * x_row = x + (int64_t) c * x_stride + (int64_t) u * 256 + u4_offset(lane);
++        if constexpr (sizeof(T) == 4) {
++            ((float4 *) v)[0] = *(const float4 *) x_row;
++            ((float4 *) v)[1] = *(const float4 *) (x_row + 32);
++        } else {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                v[i]     = iq3u4_load_val(x_row, i);
++                v[i + 4] = iq3u4_load_val(x_row, 32 + i);
++            }
++        }
++    }
++    u4_store<P>(v, nullptr, act, u, c, nu, ncg);
++}
++
++template <int MODE>
++static __device__ __forceinline__ void iq_decode_sb_f32(
++        float (&lo)[8],
++        float (&hi)[8],
++        uint32_t lo_w,
++        uint32_t hi_w,
++        const iq_unit_meta & m,
++        int sb,
++        int t,
++        int lut) {
++    if constexpr (MODE == 0) {
++        const float sc_lo = m.d_lo * (float) (2u * ((m.s_lo.x >> (4 * sb)) & 0xFu) + 1u);
++        const float sc_hi = m.d_hi * (float) (2u * ((m.s_hi.x >> (4 * sb)) & 0xFu) + 1u);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int n0l = (int) ((lo_w >> ( 4 * k)) & 0xFu);
++            const int n1l = (int) ((lo_w >> (16 + 4 * k)) & 0xFu);
++            const int n0h = (int) ((hi_w >> ( 4 * k)) & 0xFu);
++            const int n1h = (int) ((hi_w >> (16 + 4 * k)) & 0xFu);
++            lo[k]     = sc_lo * (float) (2 * n0l - 15);
++            lo[k + 4] = sc_lo * (float) (2 * n1l - 15);
++            hi[k]     = sc_hi * (float) (2 * n0h - 15);
++            hi[k + 4] = sc_hi * (float) (2 * n1h - 15);
++        }
++    } else if constexpr (MODE == 1) {
++        const float sc_lo = m.d_lo * (float) (2u * ((m.s_lo.x >> (4 * sb)) & 0xFu) + 1u);
++        const float sc_hi = m.d_hi * (float) (2u * ((m.s_hi.x >> (4 * sb)) & 0xFu) + 1u);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int n0l = (int) ((lo_w >> ( 4 * k)) & 0xFu);
++            const int n1l = (int) ((lo_w >> (16 + 4 * k)) & 0xFu);
++            const int n0h = (int) ((hi_w >> ( 4 * k)) & 0xFu);
++            const int n1h = (int) ((hi_w >> (16 + 4 * k)) & 0xFu);
++            lo[k]     = sc_lo * (float) (4 * n0l - 30 + (n0l == 15) - (n0l == 0));
++            lo[k + 4] = sc_lo * (float) (4 * n1l - 30 + (n1l == 15) - (n1l == 0));
++            hi[k]     = sc_hi * (float) (4 * n0h - 30 + (n0h == 15) - (n0h == 0));
++            hi[k + 4] = sc_hi * (float) (4 * n1h - 30 + (n1h == 15) - (n1h == 0));
++        }
++    } else if constexpr (MODE == 2) {
++        const uint32_t a0 = iq_decode_iq2_3b( lo_w        & 0xFFu,  hi_w        & 0xFu);
++        const uint32_t a2 = iq_decode_iq2_3b((lo_w >>  8) & 0xFFu, (hi_w >>  4) & 0xFu);
++        const uint32_t a1 = iq_decode_iq2_3b((lo_w >> 16) & 0xFFu, (hi_w >>  8) & 0xFu);
++        const uint32_t a3 = iq_decode_iq2_3b((lo_w >> 24) & 0xFFu, (hi_w >> 12) & 0xFu);
++        const uint32_t w0 = (sb < 4) ? m.s_lo.x : m.s_lo.y;
++        const uint32_t w1 = (sb < 4) ? m.s_hi.x : m.s_hi.y;
++        const int shf = 8 * (sb & 3);
++        const float sc0_lo = m.d_lo * (float) (2u * ((w0 >> (shf    )) & 0xFu) + 1u);
++        const float sc1_lo = m.d_lo * (float) (2u * ((w0 >> (shf + 4)) & 0xFu) + 1u);
++        const float sc0_hi = m.d_hi * (float) (2u * ((w1 >> (shf    )) & 0xFu) + 1u);
++        const float sc1_hi = m.d_hi * (float) (2u * ((w1 >> (shf + 4)) & 0xFu) + 1u);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = sc0_lo * (float) (int8_t) ((a0 >> (8 * k)) & 0xFFu);
++            lo[k + 4] = sc1_lo * (float) (int8_t) ((a2 >> (8 * k)) & 0xFFu);
++            hi[k]     = sc0_hi * (float) (int8_t) ((a1 >> (8 * k)) & 0xFFu);
++            hi[k + 4] = sc1_hi * (float) (int8_t) ((a3 >> (8 * k)) & 0xFFu);
++        }
++    } else if constexpr (MODE == 3) {
++        const int bit0 = sb * 4 + (t >> 1);
++        const int bit1 = bit0 + 2;
++        const uint32_t a0 = iq_decode_iq1_2b( lo_w        & 0xFFu, (m.dm_lo_m >> bit0) & 1u);
++        const uint32_t a2 = iq_decode_iq1_2b((lo_w >>  8) & 0xFFu, (m.dm_lo_m >> bit1) & 1u);
++        const uint32_t a1 = iq_decode_iq1_2b((lo_w >> 16) & 0xFFu, (m.dm_hi_m >> bit0) & 1u);
++        const uint32_t a3 = iq_decode_iq1_2b((lo_w >> 24) & 0xFFu, (m.dm_hi_m >> bit1) & 1u);
++        const uint32_t w0 = (sb < 4) ? m.s_lo.x : m.s_lo.y;
++        const uint32_t w1 = (sb < 4) ? m.s_hi.x : m.s_hi.y;
++        const int shf = 8 * (sb & 3);
++        const float sc0_lo = m.d_lo * (float) (2u * ((w0 >> (shf    )) & 0xFu) + 1u);
++        const float sc1_lo = m.d_lo * (float) (2u * ((w0 >> (shf + 4)) & 0xFu) + 1u);
++        const float sc0_hi = m.d_hi * (float) (2u * ((w1 >> (shf    )) & 0xFu) + 1u);
++        const float sc1_hi = m.d_hi * (float) (2u * ((w1 >> (shf + 4)) & 0xFu) + 1u);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = sc0_lo * (float) (int8_t) ((a0 >> (8 * k)) & 0xFFu);
++            lo[k + 4] = sc1_lo * (float) (int8_t) ((a2 >> (8 * k)) & 0xFFu);
++            hi[k]     = sc0_hi * (float) (int8_t) ((a1 >> (8 * k)) & 0xFFu);
++            hi[k + 4] = sc1_hi * (float) (int8_t) ((a3 >> (8 * k)) & 0xFFu);
++        }
++    } else if constexpr (MODE == 4) {
++        const uint32_t u0 = iq_unpack_2b_4( lo_w        & 0xFFu) | (iq_spread_4bits_to_bytes( hi_w        & 0xFu) << 2);
++        const uint32_t u2 = iq_unpack_2b_4((lo_w >>  8) & 0xFFu) | (iq_spread_4bits_to_bytes((hi_w >>  4) & 0xFu) << 2);
++        const uint32_t u1 = iq_unpack_2b_4((lo_w >> 16) & 0xFFu) | (iq_spread_4bits_to_bytes((hi_w >>  8) & 0xFu) << 2);
++        const uint32_t u3 = iq_unpack_2b_4((lo_w >> 24) & 0xFFu) | (iq_spread_4bits_to_bytes((hi_w >> 12) & 0xFu) << 2);
++        const uint32_t w0 = u4_pick_word(m.s_lo, sb >> 1);
++        const uint32_t w1 = u4_pick_word(m.s_hi, sb >> 1);
++        const int shf = (sb & 1) ? 16 : 0;
++        const float s0_lo = m.d_lo * (float) (int8_t) ((w0 >> (shf    )) & 0xFFu);
++        const float s1_lo = m.d_lo * (float) (int8_t) ((w0 >> (shf + 8)) & 0xFFu);
++        const float s0_hi = m.d_hi * (float) (int8_t) ((w1 >> (shf    )) & 0xFFu);
++        const float s1_hi = m.d_hi * (float) (int8_t) ((w1 >> (shf + 8)) & 0xFFu);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = s0_lo * (float) ((int) ((u0 >> (8 * k)) & 0xFFu) - 4);
++            lo[k + 4] = s1_lo * (float) ((int) ((u2 >> (8 * k)) & 0xFFu) - 4);
++            hi[k]     = s0_hi * (float) ((int) ((u1 >> (8 * k)) & 0xFFu) - 4);
++            hi[k + 4] = s1_hi * (float) ((int) ((u3 >> (8 * k)) & 0xFFu) - 4);
++        }
++    } else if constexpr (MODE == 5) {
++        const uint32_t w0 = u4_pick_word(m.s_lo, sb >> 1);
++        const uint32_t w1 = u4_pick_word(m.s_hi, sb >> 1);
++        const int shf = (sb & 1) ? 16 : 0;
++        const uint32_t b00 = (w0 >> (shf    )) & 0xFFu;
++        const uint32_t b01 = (w0 >> (shf + 8)) & 0xFFu;
++        const uint32_t b10 = (w1 >> (shf    )) & 0xFFu;
++        const uint32_t b11 = (w1 >> (shf + 8)) & 0xFFu;
++        const float dl0_lo = m.d_lo  * (float) (b00 & 0xFu), ml0_lo = m.dm_lo * (float) (b00 >> 4);
++        const float dl1_lo = m.d_lo  * (float) (b01 & 0xFu), ml1_lo = m.dm_lo * (float) (b01 >> 4);
++        const float dl0_hi = m.d_hi  * (float) (b10 & 0xFu), ml0_hi = m.dm_hi * (float) (b10 >> 4);
++        const float dl1_hi = m.d_hi  * (float) (b11 & 0xFu), ml1_hi = m.dm_hi * (float) (b11 >> 4);
++        const uint32_t u0 = iq_unpack_2b_4( lo_w        & 0xFFu);
++        const uint32_t u2 = iq_unpack_2b_4((lo_w >>  8) & 0xFFu);
++        const uint32_t u1 = iq_unpack_2b_4((lo_w >> 16) & 0xFFu);
++        const uint32_t u3 = iq_unpack_2b_4((lo_w >> 24) & 0xFFu);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = fmaf(dl0_lo, (float) ((u0 >> (8 * k)) & 0xFFu), -ml0_lo);
++            lo[k + 4] = fmaf(dl1_lo, (float) ((u2 >> (8 * k)) & 0xFFu), -ml1_lo);
++            hi[k]     = fmaf(dl0_hi, (float) ((u1 >> (8 * k)) & 0xFFu), -ml0_hi);
++            hi[k + 4] = fmaf(dl1_hi, (float) ((u3 >> (8 * k)) & 0xFFu), -ml1_hi);
++        }
++    } else if constexpr (MODE == 6) {
++        const uint32_t w0 = (sb < 4) ? m.s_lo.x : m.s_lo.y;
++        const uint32_t w1 = (sb < 4) ? m.s_hi.x : m.s_hi.y;
++        const float sc_lo = m.d_lo * (float) (int8_t) ((w0 >> (8 * (sb & 3))) & 0xFFu);
++        const float sc_hi = m.d_hi * (float) (int8_t) ((w1 >> (8 * (sb & 3))) & 0xFFu);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = sc_lo * (float) (int8_t) __shfl_sync(0xffffffffu, lut, (int) ((lo_w >> (     4 * k)) & 0xFu));
++            lo[k + 4] = sc_lo * (float) (int8_t) __shfl_sync(0xffffffffu, lut, (int) ((lo_w >> (16 + 4 * k)) & 0xFu));
++            hi[k]     = sc_hi * (float) (int8_t) __shfl_sync(0xffffffffu, lut, (int) ((hi_w >> (     4 * k)) & 0xFu));
++            hi[k + 4] = sc_hi * (float) (int8_t) __shfl_sync(0xffffffffu, lut, (int) ((hi_w >> (16 + 4 * k)) & 0xFu));
++        }
++    } else if constexpr (MODE == 7) {
++        const float sc_lo = u2_pick_half(m.d4_lo, sb >> 1);
++        const float sc_hi = u2_pick_half(m.d4_hi, sb >> 1);
++        const uint32_t u0 = iq_unpack_2b_4( lo_w        & 0xFFu);
++        const uint32_t u2 = iq_unpack_2b_4((lo_w >>  8) & 0xFFu);
++        const uint32_t u1 = iq_unpack_2b_4((lo_w >> 16) & 0xFFu);
++        const uint32_t u3 = iq_unpack_2b_4((lo_w >> 24) & 0xFFu);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = sc_lo * (float) ((int) ((u0 >> (8 * k)) & 0xFFu) - 1);
++            lo[k + 4] = sc_lo * (float) ((int) ((u2 >> (8 * k)) & 0xFFu) - 1);
++            hi[k]     = sc_hi * (float) ((int) ((u1 >> (8 * k)) & 0xFFu) - 1);
++            hi[k + 4] = sc_hi * (float) ((int) ((u3 >> (8 * k)) & 0xFFu) - 1);
++        }
++    } else if constexpr (MODE == 8) {
++        const float dl_lo = m.d_lo  * (float) iq_pick_byte(m.s_lo, sb);
++        const float ml_lo = m.dm_lo * (float) iq_pick_byte(m.s_lo, 8 + sb);
++        const float dl_hi = m.d_hi  * (float) iq_pick_byte(m.s_hi, sb);
++        const float ml_hi = m.dm_hi * (float) iq_pick_byte(m.s_hi, 8 + sb);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = fmaf(dl_lo, (float) ((lo_w >> (     4 * k)) & 0xFu), -ml_lo);
++            lo[k + 4] = fmaf(dl_lo, (float) ((lo_w >> (16 + 4 * k)) & 0xFu), -ml_lo);
++            hi[k]     = fmaf(dl_hi, (float) ((hi_w >> (     4 * k)) & 0xFu), -ml_hi);
++            hi[k + 4] = fmaf(dl_hi, (float) ((hi_w >> (16 + 4 * k)) & 0xFu), -ml_hi);
++        }
++    } else {
++        // MODE == 9 (IQ1_S)
++        const uint32_t n_lo = (m.s_lo.x >> (4 * sb)) & 0xFu;
++        const uint32_t n_hi = (m.s_hi.x >> (4 * sb)) & 0xFu;
++        const uint32_t a0 = iq_decode_iq1_2b( lo_w        & 0xFFu, n_lo >> 3);
++        const uint32_t a2 = iq_decode_iq1_2b((lo_w >>  8) & 0xFFu, n_lo >> 3);
++        const uint32_t a1 = iq_decode_iq1_2b((lo_w >> 16) & 0xFFu, n_hi >> 3);
++        const uint32_t a3 = iq_decode_iq1_2b((lo_w >> 24) & 0xFFu, n_hi >> 3);
++        const float sc_lo = m.d_lo * (float) (2u * (n_lo & 7u) + 1u);
++        const float sc_hi = m.d_hi * (float) (2u * (n_hi & 7u) + 1u);
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            lo[k]     = sc_lo * (float) (int8_t) ((a0 >> (8 * k)) & 0xFFu);
++            lo[k + 4] = sc_lo * (float) (int8_t) ((a2 >> (8 * k)) & 0xFFu);
++            hi[k]     = sc_hi * (float) (int8_t) ((a1 >> (8 * k)) & 0xFFu);
++            hi[k + 4] = sc_hi * (float) (int8_t) ((a3 >> (8 * k)) & 0xFFu);
++        }
++    }
++}
++
++template <int MODE>
++static __global__ void __launch_bounds__(128) iq3u4_unpack_to_q4u_kernel(
++        const char * __restrict__ w_src,
++        char * __restrict__ w_dst,
++        const int tiles,
++        const int nu) {
++    const int u    = blockIdx.x;
++    const int tile = blockIdx.y * 4 + threadIdx.y;
++    const int lane = threadIdx.x;
++    const int g    = lane >> 2;
++    const int t    = lane & 3;
++    const int lut  = (MODE == 6) ? (int) d_kvalues_iq4nl[lane & 15] : 0;
++
++    if (tile >= tiles) {
++        return;
++    }
++
++    const int64_t size = (int64_t) tiles * nu * 16;
++    const int64_t tu   = (int64_t) tile * nu + u;
++    constexpr int stride = iq_xq_u4_per_tu<MODE>();
++    const uint4 * xq_u = (const uint4 *) w_src + tu * stride + lane;
++
++    uint4 w[stride / 32];
++    iq_preload_unit_w<MODE>(w, xq_u);
++    const iq_unit_meta m = iq_load_meta<MODE>(w_src, size, tu * 16 + g);
++
++    // Pass 1: exact per-256 affine range [mn, mx] across 8 subblocks (32*8 = 256 weights/row)
++    float mn_lo =  INFINITY, mx_lo = -INFINITY;
++    float mn_hi =  INFINITY, mx_hi = -INFINITY;
++#pragma unroll
++    for (int sb = 0; sb < 8; ++sb) {
++        uint32_t lo_w, hi_w;
++        iq_pick_sb_words<MODE>(w, sb, lo_w, hi_w);
++        float fl[8], fh[8];
++        iq_decode_sb_f32<MODE>(fl, fh, lo_w, hi_w, m, sb, t, lut);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            mn_lo = fminf(mn_lo, fl[k]);
++            mx_lo = fmaxf(mx_lo, fl[k]);
++            mn_hi = fminf(mn_hi, fh[k]);
++            mx_hi = fmaxf(mx_hi, fh[k]);
++        }
++    }
++    mn_lo = fminf(mn_lo, __shfl_xor_sync(0xffffffffu, mn_lo, 1));
++    mn_lo = fminf(mn_lo, __shfl_xor_sync(0xffffffffu, mn_lo, 2));
++    mx_lo = fmaxf(mx_lo, __shfl_xor_sync(0xffffffffu, mx_lo, 1));
++    mx_lo = fmaxf(mx_lo, __shfl_xor_sync(0xffffffffu, mx_lo, 2));
++    mn_hi = fminf(mn_hi, __shfl_xor_sync(0xffffffffu, mn_hi, 1));
++    mn_hi = fminf(mn_hi, __shfl_xor_sync(0xffffffffu, mn_hi, 2));
++    mx_hi = fmaxf(mx_hi, __shfl_xor_sync(0xffffffffu, mx_hi, 1));
++    mx_hi = fmaxf(mx_hi, __shfl_xor_sync(0xffffffffu, mx_hi, 2));
++
++    const float d_lo   = (mx_lo > mn_lo) ? ((mx_lo - mn_lo) * (1.0f / 15.0f)) : 0.0f;
++    const float inv_lo = (mx_lo > mn_lo) ? (15.0f / (mx_lo - mn_lo)) : 0.0f;
++    const float m_lo   = fmaf(8.0f, d_lo, mn_lo);
++    const float d_hi   = (mx_hi > mn_hi) ? ((mx_hi - mn_hi) * (1.0f / 15.0f)) : 0.0f;
++    const float inv_hi = (mx_hi > mn_hi) ? (15.0f / (mx_hi - mn_hi)) : 0.0f;
++    const float m_hi   = fmaf(8.0f, d_hi, mn_hi);
++
++    // Pass 2: pack 4 Q4_U A-fragment int4s (sb0 = 2*p low nibbles, sb1 = 2*p+1 high nibbles)
++    int4 * out_q = (int4 *) w_dst + tu * 128 + lane;
++#pragma unroll
++    for (int p = 0; p < 4; ++p) {
++        uint32_t lo0, hi0, lo1, hi1;
++        iq_pick_sb_words<MODE>(w, p * 2,     lo0, hi0);
++        iq_pick_sb_words<MODE>(w, p * 2 + 1, lo1, hi1);
++        float f0l[8], f0h[8], f1l[8], f1h[8];
++        iq_decode_sb_f32<MODE>(f0l, f0h, lo0, hi0, m, p * 2,     t, lut);
++        iq_decode_sb_f32<MODE>(f1l, f1h, lo1, hi1, m, p * 2 + 1, t, lut);
++        uint32_t ax = 0u, ay = 0u, az = 0u, aw = 0u;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const uint32_t n0lx = (uint32_t) ((max(0, min(15, (int) rintf((f0l[k]     - mn_lo) * inv_lo)))) ^ 8) & 0xFu;
++            const uint32_t n1lx = (uint32_t) ((max(0, min(15, (int) rintf((f1l[k]     - mn_lo) * inv_lo)))) ^ 8) & 0xFu;
++            const uint32_t n0hx = (uint32_t) ((max(0, min(15, (int) rintf((f0h[k]     - mn_hi) * inv_hi)))) ^ 8) & 0xFu;
++            const uint32_t n1hx = (uint32_t) ((max(0, min(15, (int) rintf((f1h[k]     - mn_hi) * inv_hi)))) ^ 8) & 0xFu;
++            const uint32_t n0lz = (uint32_t) ((max(0, min(15, (int) rintf((f0l[k + 4] - mn_lo) * inv_lo)))) ^ 8) & 0xFu;
++            const uint32_t n1lz = (uint32_t) ((max(0, min(15, (int) rintf((f1l[k + 4] - mn_lo) * inv_lo)))) ^ 8) & 0xFu;
++            const uint32_t n0hz = (uint32_t) ((max(0, min(15, (int) rintf((f0h[k + 4] - mn_hi) * inv_hi)))) ^ 8) & 0xFu;
++            const uint32_t n1hz = (uint32_t) ((max(0, min(15, (int) rintf((f1h[k + 4] - mn_hi) * inv_hi)))) ^ 8) & 0xFu;
++            ax |= (n0lx | (n1lx << 4)) << (8 * k);
++            ay |= (n0hx | (n1hx << 4)) << (8 * k);
++            az |= (n0lz | (n1lz << 4)) << (8 * k);
++            aw |= (n0hz | (n1hz << 4)) << (8 * k);
++        }
++        out_q[p * 32] = make_int4((int) ax, (int) ay, (int) az, (int) aw);
++    }
++
++    if (t == 0) {
++        float2 * out_dm = (float2 *) (w_dst + size * 128);
++        out_dm[tu * 16 + g]     = make_float2(d_lo, m_lo);
++        out_dm[tu * 16 + g + 8] = make_float2(d_hi, m_hi);
++    }
++}
++
++static void dispatch_unpack_to_q4u(
++        int mode, const char * w_src, char * w_dst, int tiles, int nu, cudaStream_t stream) {
++    const dim3 grid(nu, (tiles + 3) / 4), block(32, 4);
++    switch (mode) {
++        case 0: iq3u4_unpack_to_q4u_kernel<0><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 1: iq3u4_unpack_to_q4u_kernel<1><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 2: iq3u4_unpack_to_q4u_kernel<2><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 3: iq3u4_unpack_to_q4u_kernel<3><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 4: iq3u4_unpack_to_q4u_kernel<4><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 5: iq3u4_unpack_to_q4u_kernel<5><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 6: iq3u4_unpack_to_q4u_kernel<6><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 7: iq3u4_unpack_to_q4u_kernel<7><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 8: iq3u4_unpack_to_q4u_kernel<8><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        case 9: iq3u4_unpack_to_q4u_kernel<9><<<grid, block, 0, stream>>>(w_src, w_dst, tiles, nu); break;
++        default: GGML_ABORT("iq3u4_unpack_to_q4u: invalid mode");
++    }
++}
++
++// Unified Q4_U-format prefill GEMM (EXACT ampere_prefill_mul_mat inner loop, 4 instantiations total).
++template <int P, bool swiglu>
++static __global__ void __launch_bounds__(256) iq3u4_q4u_prefill_kernel(
++        const char * __restrict__ w0,
++        const char * __restrict__ w1,
++        const u4_act<P> * __restrict__ act,
++        float * __restrict__ dst,
++        const int tiles,
++        const int nu,
++        const int ncol,
++        const int64_t dst_stride) {
++    __shared__ u4_act<P> sh[8];
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int g    = lane >> 2;
++    const int t    = lane & 3;
++
++    const int tile = blockIdx.y * 8 + warp;
++    const bool valid_tile = (tile < tiles);
++
++    act += (int64_t) blockIdx.x * nu * 8;
++
++    const int64_t size    = (int64_t) tiles * nu * 16;
++    const int64_t md_base = (int64_t) tile * nu * 16 + g;
++    const int4   * xq0 = (const int4   *) w0 + (int64_t) tile * nu * 128 + lane;
++    const float2 * xd0 = (const float2 *) (w0 + size * 128) + md_base;
++    const int4   * xq1 = swiglu ? ((const int4   *) w1 + (int64_t) tile * nu * 128 + lane) : nullptr;
++    const float2 * xd1 = swiglu ? ((const float2 *) (w1 + size * 128) + md_base) : nullptr;
++
++    float acc[8][4] = {};
++    float acc_up[8][4];
++    if constexpr (swiglu) {
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                acc_up[c][i] = 0.0f;
++            }
++        }
++    }
++
++    auto run_tile = [&](const int4 * xq, const float2 * xd, const int u, float (&out)[8][4]) {
++        int4 x[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            x[j] = u4_load(xq + (int64_t) u * 128 + j * 32);
++        }
++        const float2 dm0 = __ldg(xd + (int64_t) u * 16);
++        const float2 dm1 = __ldg(xd + (int64_t) u * 16 + 8);
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            int q[4] = {0, 0, 0, 0};
++#pragma unroll
++            for (int p = P - 1; p >= 0; --p) {
++                if constexpr (P > 1) {
++                    if (p < P - 1) {
++#pragma unroll
++                        for (int i = 0; i < 4; ++i) {
++                            q[i] <<= 4;
++                        }
++                    }
++                }
++                const int4 ba = sh[c].q[p][0][lane];
++                const int4 bb = sh[c].q[p][1][lane];
++                if (p == P - 1) {
++                    u4_mma<true >(q, x[0], ba.x, ba.y);
++                    u4_mma<true >(q, x[1], ba.z, ba.w);
++                    u4_mma<true >(q, x[2], bb.x, bb.y);
++                    u4_mma<true >(q, x[3], bb.z, bb.w);
++                } else {
++                    u4_mma<false>(q, x[0], ba.x, ba.y);
++                    u4_mma<false>(q, x[1], ba.z, ba.w);
++                    u4_mma<false>(q, x[2], bb.x, bb.y);
++                    u4_mma<false>(q, x[3], bb.z, bb.w);
++                }
++            }
++            const float4 sv = sh[c].s[t];
++            out[c][0] += fmaf(dm0.x * sv.x, (float) q[0], dm0.y * sv.z);
++            out[c][1] += fmaf(dm0.x * sv.y, (float) q[1], dm0.y * sv.w);
++            out[c][2] += fmaf(dm1.x * sv.x, (float) q[2], dm1.y * sv.z);
++            out[c][3] += fmaf(dm1.x * sv.y, (float) q[3], dm1.y * sv.w);
++        }
++    };
++
++    for (int u = 0; u < nu; ++u) {
++        const int4 * src = (const int4 *) (act + (int64_t) u * 8);
++        int4 * dst_sh = (int4 *) sh;
++        constexpr int N4 = 8 * (int) sizeof(u4_act<P>) / 16;
++        for (int i = tid; i < N4; i += 256) {
++            dst_sh[i] = src[i];
++        }
++        __syncthreads();
++        if (valid_tile) {
++            run_tile(xq0, xd0, u, acc);
++            if constexpr (swiglu) {
++                run_tile(xq1, xd1, u, acc_up);
++            }
++        }
++        __syncthreads();
++    }
++
++    if (!valid_tile) {
++        return;
++    }
++    const int tok0 = blockIdx.x * 64;
++#pragma unroll
++    for (int c = 0; c < 8; ++c) {
++        const int col0 = tok0 + c * 8 + 2 * t;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int col = col0 + (i & 1);
++            if (col < ncol) {
++                float f = acc[c][i];
++                if constexpr (swiglu) {
++                    f = iq3u4_silu(f) * acc_up[c][i];
++                }
++                dst[(int64_t) col * dst_stride + tile * 16 + g + 8 * (i >> 1)] = f;
++            }
++        }
++    }
++}
++
++static int ampere_iq3_prefill_planes() {
++    static const int p = [] {
++        const char * env = getenv("AMPERE_IQ3_PREFILL_BITS");
++        if (!env || env[0] == '\0') {
++            return 1; // initial testing default: W4A4 (568 TOPS m16n8k64.s4)
++        }
++        const int bits = atoi(env);
++        if (bits == 4) return 1;
++        if (bits == 8) return 2;
++        return 0; // legacy W8A8 s8 prefill
++    }();
++    return p;
++}
++
++static int ampere_iq3_prefill_min_n() {
++    static const int n = [] {
++        const char * env = getenv("AMPERE_IQ3_PREFILL_MIN_N");
++        return env && env[0] != '\0' ? atoi(env) : 64;
++    }();
++    return n;
++}
++
++template <int P>
++static void iq3u4_quantize_u4_x(
++        cudaStream_t stream,
++        const ggml_tensor * x,
++        u4_act<P> * act,
++        int nu,
++        int ncg,
++        int ngroups,
++        int ncol) {
++    const dim3 qgrid(nu, ngroups), qblock(32, 8);
++    if (x->type == GGML_TYPE_F32) {
++        iq3u4_quantize_u4_kernel<float, P><<<qgrid, qblock, 0, stream>>>(
++            (const float *) x->data, (int64_t) (x->nb[1] / sizeof(float)), act, nu, ncg, ncol);
++    } else {
++        iq3u4_quantize_u4_kernel<__nv_bfloat16, P><<<qgrid, qblock, 0, stream>>>(
++            (const __nv_bfloat16 *) x->data, (int64_t) (x->nb[1] / sizeof(__nv_bfloat16)), act, nu, ncg, ncol);
++    }
++}
++
++static void dispatch_prefill_single(
++        int mode, const char * w0, const iq8_act_p256 * act, const iq8_sum * sum_in, float * dst,
++        const float * lora_ax, const float * lora_b, float lora_scale,
++        int tiles, int nu, int ncol, int64_t dst_stride, dim3 pgrid, cudaStream_t stream);
++static void iq3u4_quantize_p256_x(
++        cudaStream_t stream,
++        const ggml_tensor * x,
++        const float * lora_a,
++        float * lora_ax,
++        iq8_act_p256 * act,
++        iq8_sum * sum_out,
++        bool need_sum,
++        int nu,
++        int ncg,
++        int ngroups,
++        int ncol);
++
++template <int P>
++static void iq3u4_run_prefill_s4(ggml_backend_cuda_context & ctx, const ggml_cuda_iq3u4_plan & plan) {
++    cudaStream_t stream = ctx.stream();
++    const iq3u4_mats & mats = plan.mats;
++    const size_t cnt = ggml_cuda_iq3u4_act_count(plan);
++
++    bool any_s4 = false;
++    bool any_s8 = false;
++    size_t max_bytes = 0;
++    for (int k = 0; k < mats.n; ++k) {
++        if (mats.mode[k] == 10) {
++            any_s8 = true;
++        } else {
++            any_s4 = true;
++            const size_t b = (size_t) mats.tiles[k] * (size_t) plan.nu * 16 * 136;
++            if (b > max_bytes) max_bytes = b;
++        }
++    }
++
++    if (plan.swiglu && !any_s8) {
++        const int tiles = mats.tiles[0];
++        const size_t bytes = (size_t) tiles * (size_t) plan.nu * 16 * 136;
++        ggml_cuda_pool_alloc<u4_act<P>> act(ctx.pool(), cnt);
++        ggml_cuda_pool_alloc<char> tmp0(ctx.pool(), bytes);
++        ggml_cuda_pool_alloc<char> tmp1(ctx.pool(), bytes);
++        iq3u4_quantize_u4_x<P>(stream, plan.x, act.get(), plan.nu, plan.ncg, plan.ngroups, plan.ncol);
++        dispatch_unpack_to_q4u(mats.mode[0], mats.w[0], tmp0.get(), tiles, plan.nu, stream);
++        dispatch_unpack_to_q4u(mats.mode[1], mats.w[1], tmp1.get(), tiles, plan.nu, stream);
++        const dim3 pgrid(plan.nsets, (tiles + 7) / 8);
++        iq3u4_q4u_prefill_kernel<P, true><<<pgrid, 256, 0, stream>>>(
++            tmp0.get(), tmp1.get(), act.get(), mats.dst[0], tiles, plan.nu, plan.ncol, mats.dst_stride[0]);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++
++    if (any_s4) {
++        ggml_cuda_pool_alloc<u4_act<P>> act(ctx.pool(), cnt);
++        ggml_cuda_pool_alloc<char> tmp(ctx.pool(), max_bytes);
++        iq3u4_quantize_u4_x<P>(stream, plan.x, act.get(), plan.nu, plan.ncg, plan.ngroups, plan.ncol);
++        for (int k = 0; k < mats.n; ++k) {
++            if (mats.mode[k] == 10) continue;
++            const int tiles = mats.tiles[k];
++            dispatch_unpack_to_q4u(mats.mode[k], mats.w[k], tmp.get(), tiles, plan.nu, stream);
++            const dim3 pgrid(plan.nsets, (tiles + 7) / 8);
++            iq3u4_q4u_prefill_kernel<P, false><<<pgrid, 256, 0, stream>>>(
++                tmp.get(), nullptr, act.get(), mats.dst[k], tiles, plan.nu, plan.ncol, mats.dst_stride[k]);
++        }
++    }
++
++    if (any_s8) {
++        ggml_cuda_pool_alloc<iq8_act_p256> act8(ctx.pool(), cnt);
++        iq3u4_quantize_p256_x(stream, plan.x, nullptr, nullptr, act8.get(), nullptr, false, plan.nu, plan.ncg, plan.ngroups, plan.ncol);
++        for (int k = 0; k < mats.n; ++k) {
++            if (mats.mode[k] != 10) continue;
++            const dim3 pgrid(plan.nsets, (mats.tiles[k] + 7) / 8);
++            dispatch_prefill_single(10, mats.w[k], act8.get(), nullptr, mats.dst[k],
++                                    nullptr, nullptr, 0.0f,
++                                    mats.tiles[k], plan.nu, plan.ncol, mats.dst_stride[k], pgrid, stream);
++        }
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// ---------------------------------------------------------------------------
 +// Dispatchers
 +// ---------------------------------------------------------------------------
 +template <int NCG, int NT>
@@ -3656,6 +4227,17 @@ index 0000000..7c9cb58
 +static void iq3u4_run_plan(ggml_backend_cuda_context & ctx, const ggml_cuda_iq3u4_plan & plan) {
 +    if (plan.ncol <= 0 || plan.nu <= 0) {
 +        return;
++    }
++    if (!plan.lora_a && plan.ncol >= ampere_iq3_prefill_min_n()) {
++        const int p = ampere_iq3_prefill_planes();
++        if (p == 1 && (!plan.swiglu || (plan.mats.mode[0] != 10 && plan.mats.mode[1] != 10))) {
++            iq3u4_run_prefill_s4<1>(ctx, plan);
++            return;
++        }
++        if (p == 2 && (!plan.swiglu || (plan.mats.mode[0] != 10 && plan.mats.mode[1] != 10))) {
++            iq3u4_run_prefill_s4<2>(ctx, plan);
++            return;
++        }
 +    }
 +    const size_t cnt = ggml_cuda_iq3u4_act_count(plan);
 +    ggml_cuda_pool_alloc<iq8_sum> sum;
