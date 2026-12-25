@@ -167,3 +167,79 @@ Accelerate `GSQ-RCO-IQ3_XXS` prefill above `2,000 t/s` at 16K on RTX 3090 (245 W
 
 ### Follow-Up
 - Optional future work: run the full 256K `ampere_turbo_iq3_w4a4_latest` benchmark suite if adding a 6th row (`IQ3_XXS W4A4`) to the overview/rankings charts is desired later.
+
+---
+
+## Option B Full-Stack Prefill Optimization (`UD-Q4_K_XL` / `INT4-Q4_K`, `W4A8`, `AMPERE_SPARSE_PREFILL=0`)
+
+### Goal
+Push `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` (and shared `INT4-Q4_K`) prefill past `2,000 t/s` under **`W4A8` (`AMPERE_PREFILL_BITS=8`)** with **100% exact Dense attention (`AMPERE_SPARSE_PREFILL=0`)** on RTX 3090 (24 GB, `sm_86`, 245 W), preserving determinism, perplexity/top-1 parity, `5/5` NIAH, `3/3` SP3, and `4/4` Vision OCR.
+
+### Key Architectural Changes (`patches/ampere-prefill-v2.patch`, 6 files, 32,615 B, LF)
+1. **Stage 1 — `ampere_prefill_mul_mat` 2-Stage `cp.async` Pipeline (`u4-kernels.cuh`, `u4.cuh`, `u4.cu`):**
+   - Kept `8x1` warp tiling (`128 x 64` per CTA) to maximize SMEM activation reuse (discarded `4x2` + `carveout=100` attempt `s1_ud_w4a8`, which regressed `-4.2%` to `1,855.6 t/s` at 16K due to 2x `act` traffic and starved L1).
+   - Added 2-stage double-buffered `cp.async.cg.L2::128B` activation staging with a single `__syncthreads()` per K-unit overlapped with `run_tile` and streamlined `fmaf` dequantization.
+   - Caught and fixed a 2-stage WAR shared-memory race condition revealed by the 128-token PPL determinism audit (`b8_r1` vs `b8_r2` drifted `ΔPPL=-0.04074`, `max|Δlp|=0.729389`): restructured loop to preload unit 0 -> `stage_act(nxt, u+1)` -> `run_tile(cur)` -> `cp_async_wait_all(); __syncthreads();` (restored `100.00%` determinism: `ΔPPL=+0.00000`, `max|Δlp|=0.000000`).
+   - Exposed `ggml_cuda_u4_prefill_planes()`, `ggml_cuda_u4_prefill_min_n()`, and `ggml_cuda_u4_launch_prefill()` for `smallops` fusion.
+2. **Stage 2 — `smallops` Prefill Activation Fusion (`smallops-kernels.cuh`, `smallops.cu`, toggle `AMPERE_PREFILL_SO_FUSE=1`):**
+   - Added `so_plan_weights_prefill()` (including `plan = {};` reset to prevent stale `mats.n` reuse after `so_plan_weights()` returns `false`).
+   - Extended `smallops_norm_add_norm_u4<P>` and `smallops_attn_combine_u4<P>` with `n_pad_rows` tail zeroing and multi-set `u4_act<1|2>` indexing so prefill `RMSNorm -> u4_act` and `attn_combine -> u4_act` bypass FP32 DRAM round-trips.
+3. **Stage 3 — Exact Dense FlashAttention Overhaul (`smallops-fattn.cuh`, `smallops.cu`):**
+   - Split `so_unpack_rows<W>` into sequential K and V passes to halve live registers, eliminating the `STACK:8` spill on `smallops_attn<8, false>` (`REG:255 STACK:0`).
+   - Added 100% exact block-level `-INFINITY` (`0xFC00FC00u`) mask skip via `__syncthreads_or` for non-sparse attention (zero K/V DRAM loads, unpack, or MMAs on fully masked SWA/causal batches).
+   - Enabled `GLIMMER_ATTN_W8=1` by default (broadened to `n_rows >= 256` in prefill) and added wave-quantization chunking (`AMPERE_ATTN_WAVE_CHUNKS=1`, `c in {1..4}` capped at `96 MiB` `parts` scratch).
+
+### Resource & Spill Audit (`cuobjdump --dump-resource-usage`, final build)
+- `ampere_prefill_mul_mat<1, false, {0,1}>`: `REG:98/100 STACK:0`
+- `ampere_prefill_mul_mat<1, true,  {0,1}>`: `REG:197/199 STACK:0`
+- `ampere_prefill_mul_mat<2, false, {0,1}>`: `REG:80/85 STACK:0`
+- `ampere_prefill_mul_mat<2, true,  {0,1}>`: `REG:204/208 STACK:0`
+- `smallops_norm_add_norm_u4<1..4>`: `REG:57 STACK:0 SHARED:256`
+- `smallops_attn_combine_u4<1..4>`: `REG:86 STACK:0 SHARED:4096`
+- `smallops_attn<4, false>`: `REG:254 STACK:0 SHARED:46080`
+- `smallops_attn<8, false>`: `REG:255 STACK:0 SHARED:46080` (was `STACK:8`)
+- `smallops_attn<{4,8}, true>`: `REG:255 STACK:0 SHARED:46080`
+
+### Verification Results
+- **Incremental A/B Probe (`UD-Q4_K_XL W4A8`, `-c 131072`, no `--mmproj`, `SPARSE_PREFILL=0`):**
+  - Baseline (`base_ud_w4a8`): 16K `1,936.6` | 64K `1,629.3` | 120K `1,394.5 t/s`
+  - Stage 1b (`s1b_ud_w4a8`, pre-WAR-fix): 16K `1,992.1` (+2.9%) | 64K `1,669.7` (+2.5%) | 120K `1,421.2` (+1.9%)
+  - Stage 2 (`s2_ud_w4a8`, pre-WAR-fix): 16K `2,046.9` (+5.7%) | 64K `1,702.9` (+4.5%) | 120K `1,440.4` (+3.3%)
+  - Stage 3 no-wave (`s3_ud_w4a8_nowave`, pre-WAR-fix): 64K `1,758.7` | 120K `1,467.1 t/s`
+  - Stage 3 full (`s3_ud_w4a8`, pre-WAR-fix): 16K `2,117.2` (+9.3%) | 64K `1,768.5` (+8.5%) | 120K `1,504.7` (+7.9%)
+  - Post-WAR-fix `nr_ud_w4a8_sp3`: 16K `2,065.3 t/s` (`Dec 314.7`, `NIAH=True`), `SP3 64K = 3/3` (`1,732.4 t/s`), `SP3 120K = 3/3` (`1,478.5 t/s`).
+- **128-Token KV-Cached Determinism & PPL Parity Audit (post-WAR-fix, `UD-Q4_K_XL`, `ctx=8192`):**
+  - `on_r1` vs `on_r2`: `n=121`, `ppl=7.09949` vs `7.09949` (`ΔPPL=+0.00000`), `top1=128/128 (100.00%)`, `mean=0.000000`, `max=0.000000`
+  - `off_b8` vs `on_r1`: `n=121`, `ppl=7.10321` vs `7.09949` (`ΔPPL=-0.00372`), `top1=128/128 (100.00%)`, `mean=0.018438`, `max=0.271494`
+  - `off_b0` (12-bit) vs `off_b8`: `n=121`, `ppl=7.09490` vs `7.10321` (`ΔPPL=+0.00832`), `top1=126/128 (98.44%)`
+  - `off_b0` (12-bit) vs `on_r1`: `n=121`, `ppl=7.09490` vs `7.09949` (`ΔPPL=+0.00460`), `top1=126/128 (98.44%)`, `mean=0.018533`, `max=0.111295`
+- **Full 256K Official Suite (`ampere_turbo_ud_w4a8_latest.json` vs `ampere_turbo_ud_w4a8_v1_backup.json`, RTX 3090 245 W, `--mmproj`, DFlash-2, `SPARSE_PREFILL=0`):**
+  - Short-5 decode avg: `177.0` -> **`181.5 t/s`** (`+2.5%`: `conv_ko 92.1`, `code_py 178.8`, `struct_json 293.6`, `prose_en 161.9`, `thinking_ko 181.1`)
+  - Vision OCR: **`4/4`** in **`2.27 s`** (was `2.63 s`, `-0.36 s` / `-13.7%`)
+  - 16K (`16,532`): PP `1,905.8` -> **`2,062.4 t/s`** (`+8.2%`) | Dec `255.4` -> **`265.8 t/s`** | TTFT `8.76 s` -> **`8.09 s`** | NIAH `PASS`
+  - 32K (`32,912`): PP `1,788.0` -> **`1,937.5 t/s`** (`+8.4%`) | Dec `236.0` -> **`264.9 t/s`** | TTFT `18.55 s` -> **`17.12 s`** | NIAH `PASS`
+  - 64K (`65,698`): PP `1,612.2` -> **`1,735.0 t/s`** (`+7.6%`) | Dec `283.7` -> **`286.2 t/s`** | TTFT `40.96 s` -> **`38.09 s`** | NIAH `PASS`
+  - 120K (`120,142`): PP `1,376.4` -> **`1,478.3 t/s`** (`+7.4%`) | Dec `230.1` -> **`274.5 t/s`** (`+19.3%`) | TTFT `87.65 s` -> **`81.70 s`** | NIAH `PASS`
+  - 240K (`240,158`): PP `1,030.3` -> **`1,105.7 t/s`** (`+7.3%`) | Dec `216.1` -> **`275.6 t/s`** (`+27.5%`) | TTFT `233.79 s` -> **`217.87 s`** (`-15.9 s`) | NIAH `PASS`
+  - Hardware: `load_s 16.96 s`, `VRAM peak 23,038 MiB` (`+79 MiB`), `power avg 238.1 W`, `temp peak 75 C`.
+- **Cross-Model Non-Regression & Bonus Gains (`probe_ud_w4a8.py`, `-c 131072`, no `--mmproj`, `SPARSE_PREFILL=0`):**
+  - `INT4-Q4_K (W4A8)`: 16K **`2,072.5 t/s`** (`+7.5%` vs v1 256K suite `1,928.4`, `NIAH=True`) | 64K **`1,738.9 t/s`** (`+9.1%`) | 120K **`1,480.3 t/s`** (`+10.7%`, `NIAH=True`)
+  - `UD-Q4_K_XL (W4A4)`: 16K **`2,901.4 t/s`** (`+13.9%` vs v1 256K suite `2,547.9`, `NIAH=True`) | 64K **`2,281.0 t/s`** (`+12.0%`) | 120K **`1,854.2 t/s`** (`+12.4%`, `NIAH=True`)
+  - `GSQ-RCO-IQ3_XXS (W4A8)`: 16K **`1,749.4 t/s`** (`+1.2%` vs v1 256K suite `1,728.5`, `NIAH=True`) | 64K **`1,514.5 t/s`** (`+1.4%`, `NIAH=True`)
+- **Patch Stack Verification:** Exported `patches/ampere-prefill-v2.patch` (`32,615 B`, LF, 6 files) cleanly over the 8-patch base without altering patches 1–8. Verified all 9 patches apply cleanly on a detached sparse worktree of `4d2408eae` (`FILES=80 | NORM_LF_MISMATCH=0`).
+
+### Full 5-Config Refreshed 256K Official Suite (9-Patch Engine, 245 W, `--mmproj`, DFlash-2, `SPARSE_PREFILL=0`)
+All 5 configurations passed **25/25 NIAH**, **20/20 Vision OCR**, **15/15 strict JSON**, `235.9–239.4 W avg`, `75 C peak`, and `VRAM peak <= 23,038 MiB` (baselines preserved in `*_v1_backup.json`):
+
+| Config | Short Avg (v1 → v2) | 16K PP (v1 → v2) | 32K PP (v1 → v2) | 64K PP (v1 → v2) | 120K PP (v1 → v2) | 240K PP (v1 → v2) | 240K TTFT (Δ) | OCR (s) | VRAM pk (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `INT4-Q4_K (W4A4)` | 178.6 → 176.2 | 2,597.6 → **2,917.4** (+12.3%) | 2,411.2 → **2,667.3** (+10.6%) | 2,089.2 → **2,301.4** (+10.2%) | 1,699.7 → **1,866.7** (+9.8%) | 1,190.0 → **1,308.9** (+10.0%) | **184.2 s** (-18.3 s) | 4/4 (2.01) | 22,895 |
+| `INT4-Q4_K (W4A8)` | 179.4 → 180.9 | 1,928.4 → **2,063.8** (+7.0%) | 1,813.3 → **1,939.7** (+7.0%) | 1,594.0 → **1,735.0** (+8.8%) | 1,337.3 → **1,476.8** (+10.4%) | 1,008.8 → **1,103.1** (+9.3%) | 218.4 s (-20.3 s) | 4/4 (2.31) | 22,918 |
+| `UD-Q4_K_XL (W4A4)` | 165.4 → 177.2 | 2,547.9 → **2,891.5** (+13.5%) | 2,325.6 → **2,634.2** (+13.3%) | 2,037.3 → **2,285.7** (+12.2%) | 1,649.0 → **1,858.1** (+12.7%) | 1,032.2 → **1,304.3** (+26.4%) | 185.0 s (-48.4 s) | **4/4 (1.99)** | 23,018 |
+| `UD-Q4_K_XL (W4A8)` | 177.0 → **181.5** | 1,905.8 → **2,062.4** (+8.2%) | 1,788.0 → **1,937.5** (+8.4%) | 1,612.2 → **1,735.0** (+7.6%) | 1,376.4 → **1,478.3** (+7.4%) | 1,030.3 → **1,105.7** (+7.3%) | 217.9 s (-15.9 s) | 4/4 (2.27) | 23,038 |
+| `GSQ-RCO-IQ3_XXS (W4A8)` | 121.0 → 117.0 | 1,728.5 → **1,747.4** (+1.1%) | 1,646.9 → **1,660.0** (+0.8%) | 1,493.3 → **1,513.4** (+1.3%) | 1,285.6 → **1,314.1** (+2.2%) | 976.2 → **1,009.6** (+3.4%) | 238.7 s (-8.2 s) | 4/4 (2.52) | **22,082** |
+
+- **Charts & Docs Updated:** Regenerated and visually verified `assets/bench-overview.png` (`871,557 B`) and `assets/bench-rankings.png` (`427,051 B`); updated `README.md` and `README_ko.md` with the refreshed 5-config tables, Patch #9 (`patches/ampere-prefill-v2.patch`), and tuning environment variables (`GLIMMER_ATTN_W8=1`, `AMPERE_PREFILL_SO_FUSE=1`, `AMPERE_ATTN_WAVE_CHUNKS=1`).
+
+### Follow-Up
+- Pending explicit user confirmation to `git commit` and `git push` `README.md`, `README_ko.md`, `SUMMARY.md`, `assets/bench-overview.png`, `assets/bench-rankings.png`, and `patches/ampere-prefill-v2.patch` to `origin main`.

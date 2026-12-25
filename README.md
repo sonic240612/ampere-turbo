@@ -37,7 +37,7 @@
 ## Why Ampere Turbo?
 
 - **Fastest of both worlds (Hybrid Decode + Prefill):** Keeps `glimmer-turbo`'s low-latency decode path (`ncol <= 32`) untouched—`Q4_U` / `Q4_US` INT4 Tensor Core kernels (`mma.sync.aligned.m16n8k64`), L2 weight prefetch, DFlash-2 32-node adaptive draft tree, and `smallops` fusion—while routing prompt prefill (`ncol >= 64`) through an `Amperite`-ported shared-memory tiled W4A4/W4A8 GEMM (`ampere_prefill_mul_mat`).
-- **Dramatic long-context prefill speedup:** Up to **1.79× faster 16K prefill** (`2,623.8 t/s`) and **+38.1% faster 240K prefill** (`1,203.9 t/s`, cutting 240K TTFT by **76 seconds**) vs. stock `Q4_US` decode-only builds—while preserving **5/5 NIAH** accuracy and **4/4 Vision OCR**.
+- **Dramatic long-context prefill speedup:** Up to **2,917.4 t/s 16K prefill** (`5.75 s` TTFT) and **1,308.9 t/s 240K prefill** (`184.2 s` TTFT) on `INT4-Q4_K (W4A4)` — and **2,062.4–2,063.8 t/s** on **exact dense `W4A8`** (`AMPERE_SPARSE_PREFILL=0`) via 2-stage `cp.async`, `smallops` prefill activation fusion, and `W=8` exact mask-skipping FlashAttention — while preserving **5/5 NIAH** accuracy and **4/4 Vision OCR** (as fast as **1.99 s**).
 - **Built-in Basalt-style Web Dashboard & Proxy (`serve/`):** Pure Python standard-library server (no `pip install` required) with model switching, live Decode/Prefill sparklines, VRAM/GPU/CPU telemetry, OpenAI-compatible API proxy, full request/reasoning/tool-call inspector (`/api-monitor`), and built-in chat drawer.
 - **Clean patch-over-upstream architecture:** Ships as auditable layered patches applied cleanly over pinned `llama.cpp` commit `4d2408ea`.
 
@@ -54,30 +54,30 @@ Single **RTX 3090 (24 GB)** at **245 W** power limit, Windows 11 x64, CUDA 13.2,
   <img src="assets/bench-rankings.png" alt="Ampere Turbo Workload and Prefill Speed Rankings" width="900">
 </p>
 
-### 3-Model Quantization Speed Matrix (`ampere-turbo @ 4d2408ea`, 245 W)
+### 3-Model Quantization Speed Matrix (`ampere-turbo @ 4d2408ea`, 9-patch engine, 245 W)
 
 | Model Quant / Mode | Short Avg | 16K PP / Dec | 32K PP / Dec | 64K PP / Dec | 120K PP / Dec | 240K PP / Dec | 240K TTFT | Vision OCR | Peak VRAM / Load |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`INT4-Q4_K` (W4A4)** | 178.6 t/s | **2,597.6** / **274.1** | **2,411.2** / **276.7** | **2,089.2** / 264.5 | **1,699.7** / 245.2 | **1,190.0** / 210.6 | **202.5 s** | **4/4 (2.06 s)** | 22,815 MiB / 14.81 s |
-| **`INT4-Q4_K` (W4A8)** | **179.4 t/s** | 1,928.4 / 258.0 | 1,813.3 / 250.2 | 1,594.0 / **286.4** | 1,337.3 / **269.6** | 1,008.8 / 179.7 | 238.7 s | 4/4 (2.37 s) | 22,811 MiB / 13.39 s |
-| **`UD-Q4_K_XL` (W4A4)** | 165.4 t/s | 2,547.9 / 269.5 | 2,325.6 / 260.7 | 2,037.3 / 227.3 | 1,649.0 / 266.5 | 1,032.2 / 185.0 | 233.4 s | 4/4 (2.15 s) | 22,977 MiB / 28.82 s |
-| **`UD-Q4_K_XL` (W4A8)** | 177.0 t/s | 1,905.8 / 255.4 | 1,788.0 / 236.0 | 1,612.2 / 283.7 | 1,376.4 / 230.1 | 1,030.3 / **216.1** | 233.8 s | 4/4 (2.63 s) | 22,959 MiB / **13.29 s** |
-| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 121.0 t/s | 1,728.5 / 240.5 | 1,646.9 / 195.5 | 1,493.3 / 244.4 | 1,285.6 / 221.2 | 976.2 / 209.7 | 246.9 s | 4/4 (2.56 s) | **22,084 MiB** / 14.36 s |
+| **`INT4-Q4_K` (W4A4)** | 176.2 t/s | **2,917.4** / 258.1 | **2,667.3** / **319.3** | **2,301.4** / 247.8 | **1,866.7** / 277.6 | **1,308.9** / 227.7 | **184.2 s** | 4/4 (2.01 s) | 22,895 MiB / 19.87 s |
+| **`INT4-Q4_K` (W4A8)** | 180.9 t/s | 2,063.8 / 231.2 | 1,939.7 / 251.5 | 1,735.0 / 250.5 | 1,476.8 / 267.7 | 1,103.1 / 223.2 | 218.4 s | 4/4 (2.31 s) | 22,918 MiB / **13.30 s** |
+| **`UD-Q4_K_XL` (W4A4)** | 177.2 t/s | 2,891.5 / 256.9 | 2,634.2 / 278.9 | 2,285.7 / 271.2 | 1,858.1 / **312.0** | 1,304.3 / 252.8 | 185.0 s | **4/4 (1.99 s)** | 23,018 MiB / 18.92 s |
+| **`UD-Q4_K_XL` (W4A8)** | **181.5 t/s** | 2,062.4 / **265.8** | 1,937.5 / 264.9 | 1,735.0 / **286.2** | 1,478.3 / 274.5 | 1,105.7 / **275.6** | 217.9 s | 4/4 (2.27 s) | 23,038 MiB / 16.96 s |
+| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 117.0 t/s | 1,747.4 / 233.3 | 1,660.0 / 189.9 | 1,513.4 / 188.7 | 1,314.1 / 223.5 | 1,009.6 / 195.9 | 238.7 s | 4/4 (2.52 s) | **22,082 MiB** / 18.99 s |
 
 ### Short-Context 5-Workload Breakdown (`tok/s`, `temp=0.0`, `seed=42`)
 
 | Model Quant / Mode | Korean Chat | Python Code | Struct JSON | English Prose | Korean Think | Short Avg |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`INT4-Q4_K` (W4A4)** | **95.7** | **191.1** | 286.4 | 156.6 | 163.2 | 178.6 |
-| **`INT4-Q4_K` (W4A8)** | 91.5 | 184.2 | **289.1** | 156.9 | 175.2 | **179.4** |
-| **`UD-Q4_K_XL` (W4A4)** | 94.5 | 168.6 | 278.7 | 122.0 | 163.4 | 165.4 |
-| **`UD-Q4_K_XL` (W4A8)** | 92.9 | 175.0 | 281.0 | **159.5** | **176.5** | 177.0 |
-| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 68.1 | 134.6 | 200.1 | 85.2 | 117.2 | 121.0 |
+| **`INT4-Q4_K` (W4A4)** | 93.4 | 174.5 | 287.0 | 159.5 | 166.7 | 176.2 |
+| **`INT4-Q4_K` (W4A8)** | 95.2 | 186.4 | 286.1 | 157.7 | 179.3 | 180.9 |
+| **`UD-Q4_K_XL` (W4A4)** | **98.9** | **188.4** | 283.3 | 155.7 | 159.8 | 177.2 |
+| **`UD-Q4_K_XL` (W4A8)** | 92.1 | 178.8 | **293.6** | **161.9** | **181.1** | **181.5** |
+| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 66.3 | 126.3 | 193.4 | 89.9 | 109.0 | 117.0 |
 
-- **Fastest prefill (`W4A4`):** `INT4-Q4_K (W4A4)` leads every depth from 16K (**2,597.6 t/s**) to 240K (**1,190.0 t/s**, **202.5 s** TTFT) — **+34.7%** faster at 16K and **+18.0%** faster at 240K than `INT4-Q4_K (W4A8)`.
-- **Best precision/speed balance (`W4A8`):** `W4A8` delivers ~329× lower activation quantization variance than `W4A4` (256-value blocks, `qmax=127`) while maintaining **1,905.8–1,928.4 t/s** at 16K, **1,008.8–1,030.3 t/s** at 240K, and **177.0–179.4 t/s** short-context decode.
-- **`INT4-Q4_K` / `UD-Q4_K_XL` vs. `GSQ-RCO-IQ3_XXS`:** Both 4-bit Tensor Core models (`Q4_U` / `Q4_US`) still lead short-context decode (~**1.5× faster**), while `GSQ-RCO-IQ3_XXS (W4A8)` (1-shot `IQ3_U4 -> Q4_U` pool unpack + fused SwiGLU + default `AMPERE_SPARSE_DECODE=160`) dramatically narrows the prefill gap to **1,728.5 t/s** at 16K (**+39.6%** vs. v2 `W8A8`, ~90% of `INT4-Q4_K W4A8`) and **976.2 t/s** at 240K (**+26.2%**, cutting 240K TTFT by **64.6 s** from `311.5 s` to `246.9 s`, ~97% of `INT4-Q4_K W4A8`). It also achieves **121.0 t/s** short avg (**+4.1%** vs. v2 `W8A8` / **+35.7%** vs. stock), **209.7 t/s** 240K decode (**+27.6%** vs. v2 `W8A8`), and **4/4 Vision OCR in 2.56 s** (**-0.25 s**), while using only **11.76 GB** on disk and the lowest peak VRAM (**22,084 MiB**, load `14.36 s`).
-- **Accuracy & thermal stability:** All 5 configurations passed **5/5 Cold-Prefix NIAH (25/25 total)** and **4/4 Vision OCR (20/20 total)**, running at **234–240 W avg** and **73–74 °C peak**. On a 128-token KV-cached teacher-forced audit vs. stock (`5.87729`, 116/128 shared target tokens), `IQ3_XXS W4A8` measured `ΔPPL = +0.05931` and **93.0%** top-1 agreement (`119/128`), while legacy `W8A8` (`BITS=0`) measured `ΔPPL = +0.01280` and **96.9%** (`124/128`).
+- **Fastest prefill (`W4A4`):** `INT4-Q4_K (W4A4)` leads every depth from 16K (**2,917.4 t/s**, `5.75 s` TTFT) to 240K (**1,308.9 t/s**, **184.2 s** TTFT) — **+41.4%** faster at 16K and **+18.7%** faster at 240K than `INT4-Q4_K (W4A8)`. `UD-Q4_K_XL (W4A4)` nearly ties it at **2,891.5 t/s** (16K, **+13.5%** vs. 8-patch build) and **1,304.3 t/s** (240K, **+26.4%** / **-48.4 s** TTFT vs. 8-patch build), and hits **1.99 s** Vision OCR.
+- **Exact dense `W4A8` passes 2,000+ t/s:** With `patches/ampere-prefill-v2.patch` (2-stage `cp.async`, `smallops` prefill activation fusion, `W=8` exact `-INFINITY` mask-skipping FlashAttention, and wave-quantization chunking; `AMPERE_SPARSE_PREFILL=0`), both `INT4-Q4_K (W4A8)` and `UD-Q4_K_XL (W4A8)` break 2,000 t/s at 16K (**2,063.8** / **2,062.4 t/s**, **+7.0% / +8.2%**) and exceed **1,100 t/s** at 240K (**1,103.1 / 1,105.7 t/s**, **+9.3% / +7.3%**), while topping short-context decode (**180.9 / 181.5 t/s**).
+- **`GSQ-RCO-IQ3_XXS (W4A8)`:** Reaches **1,747.4 t/s** at 16K (**+41.1%** vs. v2 `W8A8` `1,238.3 t/s`), breaks **1,009.6 t/s** at 240K (**+30.6%**, cutting 240K TTFT by **72.8 s** from `311.5 s` to `238.7 s`, ~92% of `INT4-Q4_K W4A8`), **117.0 t/s** short avg (**+31.2%** vs. stock `89.2 t/s`), and **4/4 Vision OCR in 2.52 s**, while using only **11.76 GB** on disk and the lowest peak VRAM (**22,082 MiB**).
+- **Accuracy, determinism & thermal stability:** All 5 configurations passed **5/5 Cold-Prefix NIAH (25/25 total)**, **4/4 Vision OCR (20/20 total)**, and **3/3 strict JSON (15/15 total)** at **235.9–239.4 W avg** and **75 °C peak**. On a 128-token KV-cached teacher-forced audit (`UD-Q4_K_XL`, `ctx=8192`, `n=121` shared targets), the 9-patch `W4A8` engine is **100.00% deterministic** (`on_r1` vs. `on_r2`: `ΔPPL = +0.00000`, `128/128` top-1, `max|Δlp| = 0.000000`) and matches `off_b8` (`ΔPPL = -0.00372`, `128/128` top-1) and 12-bit `off_b0` (`ΔPPL = +0.00460`, `126/128` top-1). For `IQ3_XXS W4A8`, `ΔPPL = +0.05931` (`93.0%` top-1) vs. stock `5.87729`.
 
 ---
 
@@ -95,6 +95,7 @@ All engine modifications live in `patches/` and apply cleanly on top of pinned `
 | 6 | `patches/t2-ternary-sm86.patch` | Optional `GGML_TYPE_T2` (`T2G128_F16S`) lossless ternary repack of `TQ1_0` for `sm_86` |
 | 7 | `patches/iq3-u4.patch` | 11-mode `GSQ-RCO-IQ3_XXS` engine v2+ (decode kernels, per-256 in-register INT8 scale folding, LDC-free FP32 reciprocal ALU, `Q80_U4`, `IQ4X_U4` shortlist, `smallops` fusion) plus 1-shot `IQ3_U4 -> Q4_U` (136 B/256) pool scratch unpack and unified 568 TOPS `m16n8k64.s4` prefill GEMM with fused SwiGLU (`AMPERE_IQ3_PREFILL_BITS=4\|8\|0`, default `4`) |
 | 8 | `patches/ampere-longctx.patch` | `NoPE + SWA` dynamic Block-KV cache reassembly (`AMPERE_BLOCK_KV=1`) and `O(1)` near-sparse global attention inside `smallops` (`AMPERE_SPARSE_DECODE=160`, `AMPERE_SPARSE_PREFILL=0`) |
+| 9 | `patches/ampere-prefill-v2.patch` | 2-stage `cp.async.cg.L2::128B` `ampere_prefill_mul_mat` pipeline, `smallops` prefill activation fusion (`AMPERE_PREFILL_SO_FUSE=1`), spill-free `W=8` exact `-INFINITY` mask-skipping FlashAttention (`GLIMMER_ATTN_W8=1`), and wave-quantization chunking (`AMPERE_ATTN_WAVE_CHUNKS=1`) |
 
 ---
 
@@ -121,6 +122,7 @@ git apply ..\patches\prism-explicit-post.patch
 git apply ..\patches\t2-ternary-sm86.patch
 git apply ..\patches\iq3-u4.patch
 git apply ..\patches\ampere-longctx.patch
+git apply ..\patches\ampere-prefill-v2.patch
 cd ..
 ```
 
@@ -196,7 +198,9 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `AMPERE_SPARSE_DECODE` | `160` | `O(1)` near-sparse global attention block budget during decode (`0` = dense) |
 | `AMPERE_SPARSE_PREFILL` | `0` | Opt-in `O(1)` near-sparse global attention block budget during prefill (e.g., `64`) |
 | `AMPERE_SPARSE_MIN_KV` | `24576` | Minimum KV length before sparse attention activates (100% dense below threshold) |
-| `GLIMMER_ATTN_W8` | `0` | Set `1` to enable optional `W=8` long-context FlashAttention scheduling |
+| `GLIMMER_ATTN_W8` | `1` | `W=8` FlashAttention scheduling for long-context & prefill (`n_rows >= 256`; set `0` to force `W=4`) |
+| `AMPERE_PREFILL_SO_FUSE` | `1` | Fuse prefill `RMSNorm -> u4_act` and `attn_combine -> u4_act` inside `smallops` (`0` = disable) |
+| `AMPERE_ATTN_WAVE_CHUNKS` | `1` | Wave-quantization chunking (`1–4` chunks, max `96 MiB` scratch) for dense prefill FlashAttention |
 | `MODELS` / `MMPROJ_DIR` | `./models` / `./mmproj` | Override model and vision projector directories for `run.bat` |
 | `VIDEO_FPS` | `2.0` | Target video frame sampling rate (`--video-fps`); accepts `video_url`, `input_video`, Anthropic `video`, and loopback local paths |
 | `LLAMA_ARG_VIDEO_FFMPEG_DIR` / `VIDEO_FFMPEG_DIR` | *(auto-detect)* | Directory containing both `ffmpeg` and `ffprobe` (automatically searched in `PATH` when unset) |
@@ -292,6 +296,7 @@ ampere-turbo/
 │   ├── t2-ternary-sm86.patch    # Optional GGML_TYPE_T2 ternary repack for sm_86
 │   ├── iq3-u4.patch             # IQ3_U4 v2 + 568 TOPS prefill & fused SwiGLU for GSQ-RCO-IQ3_XXS
 │   └── ampere-longctx.patch     # NoPE+SWA Block-KV reassembly & Q8_0 sparse attention
+│   └── ampere-prefill-v2.patch  # 2-stage cp.async, smallops prefill fusion & exact W=8 FA
 ├── serve/
 │   ├── server.py                # Zero-dependency dashboard & OpenAI proxy server
 │   └── web/                     # Basalt-inspired console UI, i18n, marked.js, Geist fonts
