@@ -32,6 +32,18 @@
 
 ---
 
+## Ampere Turbo v2 (Branch: `v2`)
+
+Ampere Turbo v2 replaces the Python proxy (`serve/server.py`) with a single Rust binary (`ampere-turbo.exe`) linked in-process to `llama.cpp` via `ampere-bridge.dll` (zero HTTP proxy hop):
+
+- **Modular `sm_86` kernels (`kernels/sm86/`):** Standalone `iq3u4.{cu,cuh}`, `ampere-sparse-attn.{cu,cuh}`, and `t2.{cu,cuh}` compiled via `-DAMPERE_KERNELS_DIR`, audited by `tools/audit-ptxas.ps1 -Strict` (**379/379 kernels, 0 B STACK/LOCAL spill**).
+- **In-process FFI (`crates/ampere-ffi` + `ampere-bridge.dll`):** Preserves DFlash-2 32-node adaptive tree, Jinja chat templates, tool calls, grammar, LoRA, and `mtmd` image/video while keeping `--backend proc` subprocess fallback available (`--backend auto|inproc|proc`).
+- **Lazy `mmproj` vision loading:** Defers `mmproj` until the first multimodal request (or `POST /api/mmproj/load`), saving **~3.9 GiB VRAM** on text-only runs and reclaiming **~3.5 GiB** on `POST /api/mmproj/unload`.
+- **Glimmer `EOM Guard`:** Guards `to=self` / `to=commentary` messages against premature `<|eot|>` termination (rewriting to `<|eom|>` up to 6 times per request).
+- **First-class profiles & CLI:** `build-v2.bat` (build + strict spill audit + Rust release), `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, and `ampere-turbo bench`.
+
+---
+
 > **Note:** Built and tuned specifically for single-GPU 24 GB NVIDIA Ampere (`sm_86`, RTX 3090 / 3090 Ti / A6000) running **Muse-Glimmer-1.5-30B** (both Unsloth `UD-Q4_K_XL` and Meta official `INT4-Q4_K`) with 256K `q8_0` KV cache, DFlash-2 speculative decoding, and multimodal image & video support (FFmpeg required for video).
 
 ## Why Ampere Turbo?

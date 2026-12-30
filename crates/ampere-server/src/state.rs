@@ -544,6 +544,9 @@ impl AppState {
 
         let engine = json!({
             "model": if bsnap.ready || bsnap.loading { bsnap.current_model_id.as_str() } else { "" },
+            "backend_mode": bsnap.backend_mode,
+            "mmproj": { "loaded": bsnap.mmproj_loaded, "lazy": bsnap.mmproj_lazy },
+            "eom_guard": { "enabled": bsnap.eom_guard_enabled, "triggers": bsnap.eom_guard_triggers },
             "max_context": n_ctx,
             "version": format!("W4A{} · {ENGINE_VERSION}", cur_cfg.map(|m| m.prefill_bits).unwrap_or(4)),
             "commit": ENGINE_COMMIT,

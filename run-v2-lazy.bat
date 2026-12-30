@@ -6,5 +6,5 @@ if not exist "%~dp0target\release\ampere-turbo.exe" (
     pause
     exit /b 1
 )
-"%~dp0target\release\ampere-turbo.exe" serve --config "%~dp0ampere_config.json" --lazy %*
+"%~dp0target\release\ampere-turbo.exe" serve --config "%~dp0ampere_config.json" --lazy --backend auto %*
 if errorlevel 1 pause

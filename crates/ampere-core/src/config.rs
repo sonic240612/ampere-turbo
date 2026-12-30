@@ -14,6 +14,8 @@ pub struct AmpereConfig {
     #[serde(default)]
     pub llama_bin: Option<String>,
     #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
     pub video_ffmpeg_dir: Option<String>,
@@ -32,6 +34,7 @@ impl Default for AmpereConfig {
             port: default_port(),
             backend_port: None,
             llama_bin: None,
+            backend: None,
             default_model: None,
             video_ffmpeg_dir: None,
             media_path: None,
@@ -112,6 +115,10 @@ pub struct ModelConfig {
     #[serde(default)]
     pub presence_penalty: Option<f64>,
     // Forward-compatible fields for Phase 2 / Qwen4
+    #[serde(default = "default_true")]
+    pub lazy_mmproj: bool,
+    #[serde(default = "default_true")]
+    pub eom_guard: bool,
     #[serde(default)]
     pub n_gpu_layers: Option<i32>,
     #[serde(default)]
@@ -231,6 +238,27 @@ impl AmpereConfig {
             }
         }
         p
+    }
+
+    pub fn resolve_bridge_dll(&self, root: &Path) -> PathBuf {
+        let llama_bin = self.resolve_llama_bin(root);
+        if let Some(dir) = llama_bin.parent() {
+            let sibling = dir.join("ampere-bridge.dll");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+        for cand in [
+            "llama.cpp/build-z7/bin/ampere-bridge.dll",
+            "llama.cpp/build/bin/Release/ampere-bridge.dll",
+            "llama.cpp/build/bin/ampere-bridge.dll",
+        ] {
+            let c = root.join(cand);
+            if c.exists() {
+                return c;
+            }
+        }
+        root.join("llama.cpp/build-z7/bin/ampere-bridge.dll")
     }
 }
 

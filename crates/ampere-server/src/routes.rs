@@ -2,6 +2,7 @@ use crate::assets::serve_asset;
 use crate::state::AppState;
 use ampere_core::media::normalize_video_requests;
 use ampere_core::reasoning::apply_dynamic_reasoning_budget;
+use ampere_engine::backend::{ForwardBody, ForwardRequest};
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -42,6 +43,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/monitor", get(monitor_handler))
         .route("/api/monitor/clear", post(monitor_clear_handler))
         .route("/api/pricing", post(pricing_handler))
+        .route("/api/mmproj/status", get(mmproj_status_handler))
+        .route("/api/mmproj/load", post(mmproj_load_handler))
+        .route("/api/mmproj/unload", post(mmproj_unload_handler))
         .route("/v1/models", get(models_list_handler))
         .route("/models", get(models_list_handler))
         .route("/v1/models/*id", get(model_get_handler))
@@ -141,13 +145,61 @@ async fn status_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
         .unwrap_or(0);
     Json(json!({
         "service": "ampere-turbo",
+        "backend_mode": bsnap.backend_mode,
         "model": bsnap.current_model_id,
         "loaded": bsnap.ready,
         "loading": bsnap.loading,
+        "mmproj": { "loaded": bsnap.mmproj_loaded, "lazy": bsnap.mmproj_lazy },
+        "eom_guard": { "enabled": bsnap.eom_guard_enabled, "triggers": bsnap.eom_guard_triggers },
         "started": st.started_at,
         "uptime_s": now.saturating_sub(st.started_at),
         "live": snap.get("live").cloned().unwrap_or_else(|| json!({})),
     }))
+}
+
+async fn mmproj_status_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let bsnap = st.backend.snapshot();
+    Json(json!({
+        "loaded": bsnap.mmproj_loaded,
+        "lazy": bsnap.mmproj_lazy,
+        "backend_mode": bsnap.backend_mode,
+    }))
+}
+
+async fn mmproj_load_handler(State(st): State<Arc<AppState>>) -> Response {
+    match st.backend.ensure_mmproj().await {
+        Ok(()) => {
+            let bsnap = st.backend.snapshot();
+            (
+                StatusCode::OK,
+                Json(json!({ "loaded": bsnap.mmproj_loaded, "lazy": bsnap.mmproj_lazy })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "message": e.to_string() } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn mmproj_unload_handler(State(st): State<Arc<AppState>>) -> Response {
+    match st.backend.unload_mmproj().await {
+        Ok(()) => {
+            let bsnap = st.backend.snapshot();
+            (
+                StatusCode::OK,
+                Json(json!({ "loaded": bsnap.mmproj_loaded, "lazy": bsnap.mmproj_lazy })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": { "message": e.to_string() } })),
+        )
+            .into_response(),
+    }
 }
 
 async fn logs_handler(
@@ -376,7 +428,7 @@ impl<S> Drop for SseProxyStream<S> {
 
 impl<S> Stream for SseProxyStream<S>
 where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Unpin,
 {
     type Item = Result<Bytes, std::io::Error>;
 
@@ -405,7 +457,7 @@ where
             }
             Poll::Ready(Some(Err(e))) => {
                 self.finalize(Some(&e.to_string()));
-                Poll::Ready(Some(Err(std::io::Error::other(e))))
+                Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
                 self.finalize(None);
@@ -512,16 +564,7 @@ async fn proxy_fallback_handler(
         }
     }
 
-    let target_url = format!(
-        "{}{}",
-        st.backend.backend_base_url(),
-        uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(path)
-    );
-
-    let mut req_builder = st.http_client.request(
-        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
-        &target_url,
-    );
+    let mut fwd_headers: Vec<(String, String)> = Vec::new();
     for (k, v) in &headers {
         let lk = k.as_str().to_lowercase();
         if matches!(
@@ -530,18 +573,23 @@ async fn proxy_fallback_handler(
         ) {
             continue;
         }
-        req_builder = req_builder.header(k.as_str(), v.as_bytes());
-    }
-    if !out_body.is_empty() {
-        req_builder = req_builder
-            .header(header::CONTENT_LENGTH, out_body.len().to_string())
-            .body(out_body);
-        if !headers.contains_key(header::CONTENT_TYPE) {
-            req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+        if let Ok(vs) = v.to_str() {
+            fwd_headers.push((k.as_str().to_string(), vs.to_string()));
         }
     }
+    if !out_body.is_empty() && !headers.contains_key(header::CONTENT_TYPE) {
+        fwd_headers.push(("content-type".to_string(), "application/json".to_string()));
+    }
 
-    let resp = match req_builder.send().await {
+    let fwd_req = ForwardRequest {
+        method: method.as_str().to_string(),
+        path: path.to_string(),
+        query: uri.query().unwrap_or("").to_string(),
+        headers: fwd_headers,
+        body: Bytes::from(out_body),
+    };
+
+    let resp = match st.backend.forward_request(fwd_req).await {
         Ok(r) => r,
         Err(e) => {
             if let Some(ref rid) = rec_id {
@@ -557,63 +605,45 @@ async fn proxy_fallback_handler(
         }
     };
 
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
-    let ctype = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-    let is_sse = ctype.to_lowercase().contains("text/event-stream");
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
+    let ctype = resp.content_type;
 
-    if is_sse {
-        let s = SseProxyStream {
-            inner: resp.bytes_stream(),
-            state: Arc::clone(&st),
-            rec_id,
-            http_status: status.as_u16(),
-            buf: String::new(),
-            finished: false,
-        };
-        let mut r = Response::new(Body::from_stream(s));
-        *r.status_mut() = status;
-        if let Ok(hv) = HeaderValue::from_str(&ctype) {
-            r.headers_mut().insert(header::CONTENT_TYPE, hv);
+    match resp.body {
+        ForwardBody::Stream(stream) => {
+            let s = SseProxyStream {
+                inner: stream,
+                state: Arc::clone(&st),
+                rec_id,
+                http_status: status.as_u16(),
+                buf: String::new(),
+                finished: false,
+            };
+            let mut r = Response::new(Body::from_stream(s));
+            *r.status_mut() = status;
+            if let Ok(hv) = HeaderValue::from_str(&ctype) {
+                r.headers_mut().insert(header::CONTENT_TYPE, hv);
+            }
+            r.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            r.headers_mut().insert(
+                header::HeaderName::from_static("x-accel-buffering"),
+                HeaderValue::from_static("no"),
+            );
+            r
         }
-        r.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        r.headers_mut().insert(
-            header::HeaderName::from_static("x-accel-buffering"),
-            HeaderValue::from_static("no"),
-        );
-        r
-    } else {
-        let data = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                if let Some(ref rid) = rec_id {
-                    if let Some(fin) = st.monitor.finish(rid, 502, Some(&e.to_string())) {
-                        st.req_end(&fin);
-                    }
+        ForwardBody::Full(data) => {
+            if let Some(ref rid) = rec_id {
+                st.monitor.set_json_response(rid, status.as_u16(), &data);
+                if let Some(fin) = st.monitor.finish(rid, status.as_u16(), None) {
+                    st.req_end(&fin);
                 }
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": { "message": format!("Backend read error: {e}") } })),
-                )
-                    .into_response();
             }
-        };
-        if let Some(ref rid) = rec_id {
-            st.monitor.set_json_response(rid, status.as_u16(), &data);
-            if let Some(fin) = st.monitor.finish(rid, status.as_u16(), None) {
-                st.req_end(&fin);
+            let mut r = Response::new(Body::from(data));
+            *r.status_mut() = status;
+            if let Ok(hv) = HeaderValue::from_str(&ctype) {
+                r.headers_mut().insert(header::CONTENT_TYPE, hv);
             }
+            r
         }
-        let mut r = Response::new(Body::from(data));
-        *r.status_mut() = status;
-        if let Ok(hv) = HeaderValue::from_str(&ctype) {
-            r.headers_mut().insert(header::CONTENT_TYPE, hv);
-        }
-        r
     }
 }

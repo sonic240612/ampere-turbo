@@ -1,10 +1,14 @@
-use crate::backend::{BackendSnapshot, DraftStats, EngineBackend, ModelStatus};
+use crate::args::build_llama_args;
+use crate::backend::{
+    BackendSnapshot, DraftStats, EngineBackend, ForwardBody, ForwardRequest, ForwardResponse,
+    ModelStatus,
+};
 use crate::job::WindowsJob;
 use ampere_core::config::AmpereConfig;
 use ampere_core::logs::LogRing;
-use ampere_core::media::detect_ffmpeg_dir;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,6 +46,7 @@ pub struct LlamaServerBackend {
     inner: Arc<Mutex<ProcInner>>,
     stop_poll: AtomicBool,
     poll_client: reqwest::Client,
+    proxy_client: reqwest::Client,
 }
 
 impl LlamaServerBackend {
@@ -65,6 +70,11 @@ impl LlamaServerBackend {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("reqwest client");
+        let proxy_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3600))
+            .build()
+            .expect("reqwest proxy client");
 
         let me = Arc::new(Self {
             cfg,
@@ -89,6 +99,7 @@ impl LlamaServerBackend {
             })),
             stop_poll: AtomicBool::new(false),
             poll_client,
+            proxy_client,
         });
         me.start_poller();
         me
@@ -317,136 +328,25 @@ impl EngineBackend for LlamaServerBackend {
             }
             cmd.env("PATH", new_path);
         }
-        cmd.env("SPEC_TREE_N", m.spec_tree_n.to_string());
-        cmd.env("SPEC_TREE_GROW", &m.spec_tree_grow);
-        cmd.env("GGML_CUDA_U4_PREFETCH", m.u4_prefetch.to_string());
-        cmd.env("AMPERE_PREFILL_BITS", m.prefill_bits.to_string());
-        cmd.env("AMPERE_PREFILL_MIN_N", m.prefill_min_n.to_string());
-
-        let ngl = m.n_gpu_layers.unwrap_or(999);
-        let mut args: Vec<String> = vec![
-            "-m".into(),
-            model_path.to_string_lossy().into_owned(),
-            "-ngl".into(),
-            ngl.to_string(),
-            "-fa".into(),
-            "on".into(),
-            "-np".into(),
-            "1".into(),
-            "-c".into(),
-            m.context.to_string(),
-            "-b".into(),
-            m.batch.to_string(),
-            "-ub".into(),
-            m.ubatch.to_string(),
-            "-ctk".into(),
-            m.kv.clone(),
-            "-ctv".into(),
-            m.kv.clone(),
-            "-n".into(),
-            "-1".into(),
-            "--no-context-shift".into(),
-            "--ctx-checkpoints".into(),
-            "32".into(),
-            "--cache-idle-slots".into(),
-            "--metrics".into(),
-            "--slots".into(),
-            "--jinja".into(),
-            "--temp".into(),
-            m.temp.to_string(),
-            "--top-p".into(),
-            m.top_p.to_string(),
-            "--top-k".into(),
-            m.top_k.to_string(),
-            "--alias".into(),
-            m.id.clone(),
-            "--host".into(),
-            self.backend_host.clone(),
-            "--port".into(),
-            self.backend_port.to_string(),
-        ];
-
-        if let Some(mp) = m.min_p {
-            args.extend(["--min-p".into(), mp.to_string()]);
+        let built = build_llama_args(
+            &self.cfg,
+            &self.root,
+            &m,
+            &model_path,
+            &self.backend_host,
+            self.backend_port,
+            true,
+        );
+        for (k, v) in &built.env {
+            cmd.env(k, v);
         }
-        if let Some(pp) = m.presence_penalty {
-            args.extend(["--presence-penalty".into(), pp.to_string()]);
-        }
-        if let Some(dp) = m.resolve_opt_path(&self.root, &m.draft_file) {
-            if dp.exists() {
-                args.extend([
-                    "--model-draft".into(),
-                    dp.to_string_lossy().into_owned(),
-                    "-ngld".into(),
-                    "999".into(),
-                    "--spec-type".into(),
-                    "draft-dflash".into(),
-                    "--spec-draft-n-max".into(),
-                    "15".into(),
-                ]);
-            }
-        }
-        let mut video_flag = "off";
-        if let Some(mp) = m.resolve_opt_path(&self.root, &m.mmproj_file) {
-            if mp.exists() {
-                args.extend([
-                    "--mmproj".into(),
-                    mp.to_string_lossy().into_owned(),
-                    "--image-max-tokens".into(),
-                    m.image_max_tokens.to_string(),
-                ]);
-                if m.video {
-                    args.extend(["--video-fps".into(), m.video_fps.to_string()]);
-                    if let Some(iv) = m.video_timestamp_interval {
-                        args.extend(["--video-timestamp-interval".into(), iv.to_string()]);
-                    }
-                    let ff_cfg = m
-                        .video_ffmpeg_dir
-                        .as_deref()
-                        .or(self.cfg.video_ffmpeg_dir.as_deref());
-                    if let Some(ffdir) = detect_ffmpeg_dir(ff_cfg) {
-                        args.extend(["--video-ffmpeg-dir".into(), ffdir]);
-                        video_flag = "on";
-                    }
-                }
-                if let Some(media_p) = m
-                    .media_path
-                    .as_deref()
-                    .or(self.cfg.media_path.as_deref())
-                {
-                    args.extend(["--media-path".into(), media_p.to_string()]);
-                }
-                if m.media_allow_private_urls
-                    .or(self.cfg.media_allow_private_urls)
-                    .unwrap_or(false)
-                {
-                    args.push("--media-allow-private-urls".into());
-                }
-            }
-        }
-        let mut lora_note = String::new();
-        if let Some(lp) = m.resolve_opt_path(&self.root, &m.lora_file) {
-            if lp.exists() {
-                args.extend(["--lora".into(), lp.to_string_lossy().into_owned()]);
-                if let Some(name) = lp.file_name().and_then(|n| n.to_str()) {
-                    lora_note = format!(", lora={name}");
-                }
-            }
-        }
-        args.extend([
-            "--reasoning-budget".into(),
-            m.reasoning_budget_cli().to_string(),
-            "--reasoning-budget-message".into(),
-            m.reasoning_budget_message_or_default().to_string(),
-        ]);
-        args.extend(m.extra_args.iter().cloned());
-        cmd.args(&args);
+        cmd.args(&built.args);
 
         self.logs.add(
             "srv",
             &format!(
-                "Starting llama-server for {model_id} (W4A{}, ctx={}, kv={}, video={video_flag}{lora_note})",
-                m.prefill_bits, m.context, m.kv
+                "Starting llama-server for {model_id} (W4A{}, ctx={}, kv={}, video={}{})",
+                m.prefill_bits, m.context, m.kv, built.video_flag, built.lora_note
             ),
             None,
         );
@@ -533,8 +433,17 @@ impl EngineBackend for LlamaServerBackend {
         }
     }
 
+    fn backend_mode(&self) -> &str {
+        if self.attach_url.is_some() {
+            "attach"
+        } else {
+            "proc"
+        }
+    }
+
     fn snapshot(&self) -> BackendSnapshot {
         let inner = self.inner.lock().unwrap();
+        let cur_cfg = self.cfg.find_model(&inner.current_model_id);
         BackendSnapshot {
             ready: inner.ready,
             loading: inner.loading,
@@ -544,6 +453,12 @@ impl EngineBackend for LlamaServerBackend {
             props_cache: inner.props_cache.clone(),
             last_slots: inner.last_slots.clone(),
             last_draft_stats: inner.last_draft_stats.clone(),
+            backend_mode: self.backend_mode().to_string(),
+            mmproj_loaded: inner.ready
+                && cur_cfg.is_some_and(|m| m.mmproj_file.is_some() && !m.lazy_mmproj),
+            mmproj_lazy: cur_cfg.is_some_and(|m| m.mmproj_file.is_some() && m.lazy_mmproj),
+            eom_guard_enabled: cur_cfg.is_some_and(|m| m.eom_guard),
+            eom_guard_triggers: 0,
         }
     }
 
@@ -555,6 +470,50 @@ impl EngineBackend for LlamaServerBackend {
         let mut inner = self.inner.lock().unwrap();
         inner.last_draft_stats.offered = Some(offered);
         inner.last_draft_stats.accepted = Some(accepted);
+    }
+
+    async fn forward_request(&self, req: ForwardRequest) -> Result<ForwardResponse> {
+        let pq = if req.query.is_empty() {
+            req.path
+        } else {
+            format!("{}?{}", req.path, req.query)
+        };
+        let target_url = format!("{}{}", self.backend_base_url(), pq);
+        let mut rb = self.proxy_client.request(
+            reqwest::Method::from_bytes(req.method.as_bytes()).unwrap_or(reqwest::Method::GET),
+            &target_url,
+        );
+        for (k, v) in &req.headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        if !req.body.is_empty() {
+            rb = rb
+                .header(reqwest::header::CONTENT_LENGTH, req.body.len().to_string())
+                .body(req.body);
+        }
+        let resp = rb.send().await?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        if content_type.to_lowercase().contains("text/event-stream") {
+            let s = resp.bytes_stream().map_err(std::io::Error::other);
+            Ok(ForwardResponse {
+                status,
+                content_type,
+                body: ForwardBody::Stream(Box::pin(s)),
+            })
+        } else {
+            let data = resp.bytes().await?;
+            Ok(ForwardResponse {
+                status,
+                content_type,
+                body: ForwardBody::Full(data),
+            })
+        }
     }
 
     async fn shutdown(&self) -> Result<()> {

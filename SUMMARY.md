@@ -298,3 +298,55 @@ Advance the pinned `ggml-org/llama.cpp` submodule from `4d2408eae12dd2c937c6ee5d
 ### Next Steps
 - Phase 2: Extract custom CUDA kernels from `patches/` into `kernels/sm86/`, build `ampere-ffi` direct `libllama`/`libmtmd` bindings, implement lazy `mmproj` vision loading, and add Glimmer `EOM Guard`.
 - Phase 3: Integrate `W4A8` 1-shot INT8 unpack + `cuBLAS INT8` prefill, GPU Top-K / 1-pass argmax, and DFlash-2 `SVD512` shortlist LM-head with `spill 0 B` audits.
+
+
+---
+
+## Ampere Turbo v2 Renewal — Phase 2 & Phase 3 (Branch: `v2`)
+
+### Goal
+Complete Phase 2 (kernel extraction, strict `cuobjdump` spill audit, in-process C ABI bridge `ampere-bridge.dll` + `crates/ampere-ffi`, lazy `mmproj` vision loading, Glimmer `EOM Guard`) and Phase 3 (`iq3u4.cu` 0 B spill remediation, `ModelFamily` / `RecommendedProfile` metadata, `ampere-turbo bench` CLI, unified `build-v2.bat`).
+
+### Changes Implemented
+1. **Kernel Extraction & Audit Gate (`kernels/sm86/`, `tools/audit-ptxas.ps1`):**
+   - Moved 6 standalone Ampere CUDA kernel files (`iq3u4.{cu,cuh}`, `ampere-sparse-attn.{cu,cuh}`, `t2.{cu,cuh}`) from `llama.cpp/ggml/src/ggml-cuda/` into `kernels/sm86/`.
+   - Added `-DAMPERE_KERNELS_DIR` hook in `llama.cpp/ggml/src/ggml-cuda/CMakeLists.txt` and fixed 2 `"ggml-cuda/..."` include lines in `ggml-cuda.cu`.
+   - Added `tools/audit-ptxas.ps1` (case-sensitive `-cmatch "iq3u4|ampere_sparse|[0-9]+t2_"`, `-Strict` exits non-zero on any `STACK > 0` or `LOCAL > 0`).
+2. **Lazy `mmproj` & Glimmer `EOM Guard` (`llama.cpp/tools/server/server-context.{h,cpp}`):**
+   - Deferred `mtmd_init_from_file()` when `AMPERE_LAZY_MMPROJ` is enabled (saving VRAM on text-only workloads and accelerating startup), storing `lazy_media_marker` safely and populating `mtmd_cap` from `mtmd_get_cap_from_file()` (`inp_vision`/`inp_audio`).
+   - Added `ensure_mmproj_loaded()`, `unload_mmproj()`, `is_mmproj_loaded()`, `has_lazy_mmproj()`, and automatic on-demand load trigger inside `server_routes::handle_completions_impl`.
+   - Added Glimmer `EOM Guard` (`AMPERE_GLIMMER_EOM_GUARD`, default enabled for models with `<|eom|>` + `<|eot|>`, capped at `AMPERE_GLIMMER_EOM_GUARD_MAX=6`) converting premature `<|eot|>` inside `to=self`/`to=commentary` into `<|eom|>` before `process_token()` on both single-token and speculative decode paths.
+3. **In-Process FFI Bridge (`crates/ampere-ffi/`, `crates/ampere-engine/`, `crates/ampere-server/`):**
+   - Added `crates/ampere-ffi/bridge/ampere_bridge.{h,cpp}` exporting C ABI v2 over `server_context` + `server_routes` + `llama-common` + `mtmd` (linked with `cpp-httplib` into `ampere-bridge.dll` via `-DAMPERE_BRIDGE_DIR`).
+   - Added `ampere_bridge_set_env` (`_putenv_s` on Windows) after live E2E caught that Rust `std::env::set_var` does not update the MSVC `ucrtbase.dll` `_environ` cache read by `std::getenv()` inside `ampere-bridge.dll` / `ggml-cuda.dll`.
+   - Added `InProcessBackend` (`--backend auto|inproc|proc`), extracted shared `crates/ampere-engine/src/args.rs`, replaced direct `reqwest` forwarding in `ampere-server/src/routes.rs` with `EngineBackend::forward_request`, and added `GET /api/mmproj/status`, `POST /api/mmproj/load`, and `POST /api/mmproj/unload`.
+4. **Register Spill Remediation (`kernels/sm86/iq3u4.cu`):**
+   - Updated `__launch_bounds__(..., 1)` on the 7 spilling kernel definitions (`iq3u4_decode_kernel`, `iq3u4_decode_hetero_kernel`, `iq3u4_decode_swiglu_rt_kernel`, `iq3u4_decode_p256_kernel`, `iq3u4_decode_p256_hetero_kernel`, `iq3u4_decode_p256_swiglu_rt_kernel`, `iq3u4_prefill_single_kernel`), reducing register spills from **15 kernels (STACK 8–24 B)** to **0 kernels (0 B STACK/LOCAL spill)**.
+5. **Model Profiles & Bench CLI (`crates/ampere-core/`, `crates/ampere-cli/`, `build-v2.bat`, `run-v2-lazy.bat`):**
+   - Added `ModelFamily` / `RecommendedProfile` (`muse-glimmer`, `qwen4-moe`, `qwen-moe`, `dense`) and extra GGUF metadata keys (`expert_used_count`, `head_count`, `head_count_kv`, `embedding_length`).
+   - Added `lazy_mmproj`, `eom_guard`, `backend`, and `resolve_bridge_dll()` to `AmpereConfig` / `ModelConfig`.
+   - Added `ampere-turbo bench` CLI subcommand and updated `doctor`, `models`, `build-v2.bat` (build + strict spill audit + Rust release), and `run-v2-lazy.bat`.
+
+### Verification Results (RTX 3090, 245 W, CUDA 13.2, `v2` branch)
+- **Build & Spill Audit (`build-v2.bat`):** exit `0`.
+  - `ampere-bridge.dll`, `llama-server-impl.dll`, `llama-server.exe`, `ggml-cuda.dll` linked cleanly.
+  - `tools/audit-ptxas.ps1 -Strict`: **379/379** `iq3u4|ampere_sparse|[0-9]+t2_` kernels, `Max REG: 255`, `Max SHARED: 33024 B`, **`Spill count: 0` (was 15)**.
+  - `target\release\ampere-turbo.exe` built cleanly with 0 warnings.
+- **Unit Tests (`cargo test --workspace`):** exit `0`, **9/9 PASS** (`ampere_core` 8/8, `ampere_ffi` 1/1 loading `ampere-bridge.dll` ABI v2).
+- **CLI Diagnostics:** `doctor` exit `0` (`ampere-bridge: OK (ABI v2)`, `kernels/sm86: 6 file(s)`, `ffmpeg (video): OK`, 4/4 GGUF models parsed, `no problems found`); `models` exit `0`.
+- **Live In-Process E2E (`--lazy --backend inproc`, `muse-glimmer-1.5-ampere-turbo-iq3-xxs` + DFlash-2 + `mmproj` + LoRA):**
+  - `llama-server.exe` process count: **`0`** throughout load, inference, and shutdown.
+  - `/v1/status`: `backend_mode: "inproc"`, `mmproj: { lazy: true, loaded: false }`, `eom_guard: { enabled: true, triggers: 0 }`.
+  - Idle VRAM: `1,325 MiB` | Loaded (lazy `mmproj` off): **`18,038 MiB`** (down from `21,538 MiB` eager; **`3,940 MiB` saved vs. loaded `21,978 MiB`**).
+  - Non-streaming chat: `"4"` (exact). Streaming chat: `HTTP 200`, `HAS_DONE=True`.
+  - `POST /api/mmproj/load` -> `loaded: true`, VRAM `21,978 MiB` (`+3,940 MiB`).
+  - `POST /api/mmproj/unload` -> `loaded: false`, VRAM `18,478 MiB` (**`3,500 MiB` reclaimed**).
+  - Cleanup: `0` stray `llama-server` or `ampere-turbo` processes.
+- **Built-in `ampere-turbo bench` (`inproc`, `W4A8`, `lazy_mmproj=true`, `eom_guard=true`, LoRA active):**
+  - `512`-target (`793` actual tokens): load `12,187.4 ms`, PP **`1,260.3 t/s`**, TG **`236.6 t/s`** (`57/106` draft accepted), wall `900.4 ms`.
+  - `2048`-target (`2,718` actual tokens): load `12,325.4 ms`, PP **`1,642.4 t/s`**, TG **`233.9 t/s`** (`57/114` draft accepted), wall `1,932.3 ms`.
+
+### Follow-Up
+- Add a local `Qwen4-35B-A3B` GGUF benchmark once the model file is available in `C:\LLM\llama.cpp\models\`.
+- Add an automated multimodal image/video E2E test confirming first-request auto-loading of deferred `mmproj`.
+- Optionally add `--quiet` flag to `ampere-turbo bench` to suppress verbose `create_tensor` engine logs during CLI benchmark runs.

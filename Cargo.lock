@@ -17,11 +17,14 @@ version = "2.0.0"
 dependencies = [
  "ampere-core",
  "ampere-engine",
+ "ampere-ffi",
  "ampere-server",
  "anyhow",
  "axum",
+ "bytes",
  "chrono",
  "clap",
+ "serde_json",
  "tokio",
 ]
 
@@ -46,13 +49,28 @@ name = "ampere-engine"
 version = "2.0.0"
 dependencies = [
  "ampere-core",
+ "ampere-ffi",
  "anyhow",
  "async-trait",
+ "bytes",
+ "futures-util",
  "nvml-wrapper",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-stream",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ampere-ffi"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "libloading",
  "tokio",
  "windows-sys 0.59.0",
 ]

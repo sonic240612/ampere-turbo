@@ -6,6 +6,36 @@ use std::path::Path;
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_STRING_BYTES: u64 = 16 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFamily {
+    MuseGlimmer,
+    Qwen4Moe,
+    QwenMoe,
+    Dense,
+    Other,
+}
+
+impl ModelFamily {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelFamily::MuseGlimmer => "muse-glimmer",
+            ModelFamily::Qwen4Moe => "qwen4-moe",
+            ModelFamily::QwenMoe => "qwen-moe",
+            ModelFamily::Dense => "dense",
+            ModelFamily::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecommendedProfile {
+    pub family: ModelFamily,
+    pub spec_type: Option<&'static str>,
+    pub prefill_bits: u32,
+    pub eom_guard: bool,
+    pub lazy_mmproj: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GgufMeta {
     pub version: u32,
@@ -16,7 +46,56 @@ pub struct GgufMeta {
     pub context_length: Option<u64>,
     pub block_count: Option<u64>,
     pub expert_count: Option<u64>,
+    pub expert_used_count: Option<u64>,
+    pub head_count: Option<u64>,
+    pub head_count_kv: Option<u64>,
+    pub embedding_length: Option<u64>,
     pub file_bytes: u64,
+}
+
+impl GgufMeta {
+    pub fn family(&self) -> ModelFamily {
+        let arch = self.architecture.as_deref().unwrap_or("").to_ascii_lowercase();
+        let name = self.name.as_deref().unwrap_or("").to_ascii_lowercase();
+        if arch.contains("muse") || arch.contains("glimmer") || name.contains("muse-glimmer") || name.contains("muse glimmer") {
+            ModelFamily::MuseGlimmer
+        } else if arch.contains("qwen4") || name.contains("qwen4") {
+            ModelFamily::Qwen4Moe
+        } else if (arch.contains("qwen") && arch.contains("moe")) || (arch.contains("qwen") && self.expert_count.unwrap_or(0) > 1) {
+            ModelFamily::QwenMoe
+        } else if self.expert_count.unwrap_or(0) <= 1 && !arch.is_empty() {
+            ModelFamily::Dense
+        } else {
+            ModelFamily::Other
+        }
+    }
+
+    pub fn recommended_profile(&self) -> RecommendedProfile {
+        let family = self.family();
+        match family {
+            ModelFamily::MuseGlimmer => RecommendedProfile {
+                family,
+                spec_type: Some("draft-dflash"),
+                prefill_bits: 8,
+                eom_guard: true,
+                lazy_mmproj: true,
+            },
+            ModelFamily::Qwen4Moe | ModelFamily::QwenMoe => RecommendedProfile {
+                family,
+                spec_type: None,
+                prefill_bits: 8,
+                eom_guard: false,
+                lazy_mmproj: true,
+            },
+            _ => RecommendedProfile {
+                family,
+                spec_type: None,
+                prefill_bits: 4,
+                eom_guard: false,
+                lazy_mmproj: true,
+            },
+        }
+    }
 }
 
 fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
@@ -158,6 +237,10 @@ pub fn inspect_gguf_header(path: &Path) -> Result<GgufMeta> {
     let mut ctx_candidates: Vec<(String, u64)> = Vec::new();
     let mut blk_candidates: Vec<(String, u64)> = Vec::new();
     let mut exp_candidates: Vec<(String, u64)> = Vec::new();
+    let mut exp_used_candidates: Vec<(String, u64)> = Vec::new();
+    let mut head_candidates: Vec<(String, u64)> = Vec::new();
+    let mut head_kv_candidates: Vec<(String, u64)> = Vec::new();
+    let mut embd_candidates: Vec<(String, u64)> = Vec::new();
 
     for _ in 0..kv_count {
         let key = read_string(&mut r)?;
@@ -178,35 +261,43 @@ pub fn inspect_gguf_header(path: &Path) -> Result<GgufMeta> {
             if let Some(v) = read_u64_like(&mut r, vtype)? {
                 exp_candidates.push((key, v));
             }
+        } else if key.ends_with(".expert_used_count") {
+            if let Some(v) = read_u64_like(&mut r, vtype)? {
+                exp_used_candidates.push((key, v));
+            }
+        } else if key.ends_with(".attention.head_count_kv") {
+            if let Some(v) = read_u64_like(&mut r, vtype)? {
+                head_kv_candidates.push((key, v));
+            }
+        } else if key.ends_with(".attention.head_count") {
+            if let Some(v) = read_u64_like(&mut r, vtype)? {
+                head_candidates.push((key, v));
+            }
+        } else if key.ends_with(".embedding_length") {
+            if let Some(v) = read_u64_like(&mut r, vtype)? {
+                embd_candidates.push((key, v));
+            }
         } else {
             skip_value(&mut r, vtype)?;
         }
     }
 
-    if let Some(ref arch) = meta.architecture {
-        let ctx_k = format!("{arch}.context_length");
-        let blk_k = format!("{arch}.block_count");
-        let exp_k = format!("{arch}.expert_count");
-        meta.context_length = ctx_candidates
-            .iter()
-            .find(|(k, _)| k == &ctx_k)
-            .or_else(|| ctx_candidates.first())
-            .map(|(_, v)| *v);
-        meta.block_count = blk_candidates
-            .iter()
-            .find(|(k, _)| k == &blk_k)
-            .or_else(|| blk_candidates.first())
-            .map(|(_, v)| *v);
-        meta.expert_count = exp_candidates
-            .iter()
-            .find(|(k, _)| k == &exp_k)
-            .or_else(|| exp_candidates.first())
-            .map(|(_, v)| *v);
-    } else {
-        meta.context_length = ctx_candidates.first().map(|(_, v)| *v);
-        meta.block_count = blk_candidates.first().map(|(_, v)| *v);
-        meta.expert_count = exp_candidates.first().map(|(_, v)| *v);
-    }
+    let pick = |cands: &[(String, u64)], suffix: &str| -> Option<u64> {
+        if let Some(ref arch) = meta.architecture {
+            let exact = format!("{arch}{suffix}");
+            if let Some((_, v)) = cands.iter().find(|(k, _)| k == &exact) {
+                return Some(*v);
+            }
+        }
+        cands.first().map(|(_, v)| *v)
+    };
+    meta.context_length = pick(&ctx_candidates, ".context_length");
+    meta.block_count = pick(&blk_candidates, ".block_count");
+    meta.expert_count = pick(&exp_candidates, ".expert_count");
+    meta.expert_used_count = pick(&exp_used_candidates, ".expert_used_count");
+    meta.head_count = pick(&head_candidates, ".attention.head_count");
+    meta.head_count_kv = pick(&head_kv_candidates, ".attention.head_count_kv");
+    meta.embedding_length = pick(&embd_candidates, ".embedding_length");
 
     Ok(meta)
 }
@@ -255,6 +346,21 @@ mod tests {
         assert_eq!(m.architecture.as_deref(), Some("qwen4exp"));
         assert_eq!(m.context_length, Some(524_288));
         assert_eq!(m.expert_count, Some(256));
+        assert_eq!(m.family(), ModelFamily::Qwen4Moe);
+        assert_eq!(m.recommended_profile().prefill_bits, 8);
+    }
+
+    #[test]
+    fn family_detection_muse_glimmer() {
+        let m = GgufMeta {
+            architecture: Some("muse_glimmer".into()),
+            ..Default::default()
+        };
+        assert_eq!(m.family(), ModelFamily::MuseGlimmer);
+        let p = m.recommended_profile();
+        assert!(p.eom_guard);
+        assert!(p.lazy_mmproj);
+        assert_eq!(p.spec_type, Some("draft-dflash"));
     }
 
     #[test]
