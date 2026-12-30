@@ -243,3 +243,26 @@ All 5 configurations passed **25/25 NIAH**, **20/20 Vision OCR**, **15/15 strict
 
 ### Follow-Up
 - Pending explicit user confirmation to `git commit` and `git push` `README.md`, `README_ko.md`, `SUMMARY.md`, `assets/bench-overview.png`, `assets/bench-rankings.png`, and `patches/ampere-prefill-v2.patch` to `origin main`.
+
+
+---
+
+## `llama.cpp` Submodule Bump (`4d2408eae` -> `2fead039f`)
+
+### Goal
+Advance the pinned `ggml-org/llama.cpp` submodule from `4d2408eae12dd2c937c6ee5d3325f2fcbcd9b009` to `2fead039fe2fd66454700420662ccb7132ef6f09` (2026-12-30), rebase the 9-patch stack cleanly, rebuild `llama-server.exe` with video support (`MTMD_VIDEO=ON`), and verify runtime health.
+
+### Changes
+- Updated `versions.env` and `llama.cpp` submodule pointer to `2fead039fe2fd66454700420662ccb7132ef6f09`.
+- Rebased and re-exported 4 patches (LF endings):
+  - `patches/glimmer-turbo.patch` (`518,455 B`): resolved upstream context changes in `common/sampling.cpp` (preserving `fast_top_k()` / `set_logits_top_k()` alongside upstream `top_k` parameter on `set_logits`), `ggml/src/ggml-cuda/mm.cu` (kept `#include "mm-small-m.cuh"` with `dflash2.cuh`/`u4.cuh`), and `src/models/{models.h,dflash.cpp,dflash2.cpp}` (`build_layers(inp_tokens, inp_out_ids = nullptr, inp_embd = nullptr)`).
+  - `patches/q4-us.patch` (`30,002 B`): updated `src/models/dflash2.cpp` `is_block` partial-logits guard to include `GGML_TYPE_Q4_US`.
+  - `patches/t2-ternary-sm86.patch` (`46,842 B`): auto-merged cleanly via 3-way apply over updated `mm.cu` context.
+  - `patches/iq3-u4.patch` (`327,854 B`): updated `src/models/dflash2.cpp` `is_block` partial-logits guard to include `GGML_TYPE_IQ4X_U4`.
+- Unchanged patches (applied cleanly verbatim): `glimmer-w8-attn.patch`, `ampere-prefill.patch`, `prism-explicit-post.patch`, `ampere-longctx.patch`, `ampere-prefill-v2.patch`.
+
+### Verification
+- Fresh detached worktree verification at `2fead039f`: all 9 patches passed `git apply --check && git apply` sequentially with 0 errors.
+- Rebuilt `llama.cpp/build-z7/bin/llama-server.exe` via Ninja + CUDA 13.2 + MSVC 19.44 (`CMAKE_CUDA_ARCHITECTURES=86`, `MTMD_VIDEO=ON`, 0 errors; OpenSSL not found in environment so HTTPS client disabled).
+- `llama-server.exe --version`: `version: 1.2.0-dev (build 409, commit 2fead039f)`.
+- Live smoke test (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, `-c 8192 -ctk q8_0 -ctv q8_0`, `AMPERE_PREFILL_BITS=8`, `AMPERE_SPARSE_PREFILL=0`, `AMPERE_BLOCK_KV=1`): `/health` OK, prompt `"2 + 2 ="` returned `' 4\n2 + 2 = 4\n2 + 2 ='` (16 tokens), server exited cleanly.

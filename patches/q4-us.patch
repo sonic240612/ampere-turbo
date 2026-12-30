@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index cd9c13d..02804ba 100644
+index cd9c13dce8628161dde766590dcfd715e633ae29..02804ba99390fd6137ff627f18b7f47d476f1510 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -263,6 +263,8 @@ extern "C" {
@@ -12,7 +12,7 @@ index cd9c13d..02804ba 100644
          GGML_TYPE_COUNT   = 144,
      };
 diff --git a/ggml/src/ggml-cuda/dflash2.cu b/ggml/src/ggml-cuda/dflash2.cu
-index 52cb5b1..31fc842 100644
+index 52cb5b1c5b1a7ba9c5c82b55ef4bf848fdc67af0..31fc842c150e53a121d5c2936bec1f025614ddf5 100644
 --- a/ggml/src/ggml-cuda/dflash2.cu
 +++ b/ggml/src/ggml-cuda/dflash2.cu
 @@ -316,7 +316,7 @@ static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tens
@@ -60,7 +60,7 @@ index 52cb5b1..31fc842 100644
          std::copy(rest.begin(), rest.end(), args.units);
  
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index c025c68..cf46225 100644
+index d82057578a6432971363951ab4267519e4885c41..932dd1f0ba2dd44eade3020d5204d37d76d2dff4 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -170,7 +170,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
@@ -82,7 +82,7 @@ index c025c68..cf46225 100644
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a54d03e..7e729f9 100644
+index a54d03e4395cbcd30e67094c916b45469c7cc5e0..7e729f915f8850bb757bd4ed26a45d7b36f26845 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3744,7 +3744,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
@@ -95,10 +95,10 @@ index a54d03e..7e729f9 100644
                  }
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index f68f0d0..b857853 100644
+index f49afe5074efeba20cd58d3cb566993c934995d3..38c33d574d7296afcca92e5ede0a5516d51c8611 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
-@@ -906,7 +906,7 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -935,7 +935,7 @@ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
          ggml_cuda_bf16_mul_mat(ctx, dst);
          return;
      }
@@ -108,7 +108,7 @@ index f68f0d0..b857853 100644
          return;
      }
 diff --git a/ggml/src/ggml-cuda/smallops.cu b/ggml/src/ggml-cuda/smallops.cu
-index 85b36e0..7c5ae7a 100644
+index 85b36e05563386a7a20b7e041f736abd3f88a907..7c5ae7aaa8213f5ced4ea902883fe9b09e903799 100644
 --- a/ggml/src/ggml-cuda/smallops.cu
 +++ b/ggml/src/ggml-cuda/smallops.cu
 @@ -268,8 +268,9 @@ static bool so_match_norms(const ggml_cgraph * cgraph, const int i, so_norms & m
@@ -133,7 +133,7 @@ index 85b36e0..7c5ae7a 100644
      }
      const ggml_cuda_kernel_launch_params params(dim3(ggml_nrows(m.x), 1, 1), dim3(1024, 1, 1), 0, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/u4-kernels.cuh b/ggml/src/ggml-cuda/u4-kernels.cuh
-index 5042548..ac93228 100644
+index 5042548d21591181590ebd16f0ef05bb6336dc33..ac93228e8d813b15b5a4b810a6ba5cf5f2feab9d 100644
 --- a/ggml/src/ggml-cuda/u4-kernels.cuh
 +++ b/ggml/src/ggml-cuda/u4-kernels.cuh
 @@ -198,7 +198,7 @@ static __device__ __forceinline__ void u4_mma(int (&c)[4], const int4 & a, const
@@ -177,7 +177,7 @@ index 5042548..ac93228 100644
              }
          }
 diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
-index 7770f43..a067a9f 100644
+index 7770f436940749070663b4c10ec1682ca9ab3e3a..a067a9f423958a5e25c646dfcdb1560253d8fde5 100644
 --- a/ggml/src/ggml-cuda/u4.cu
 +++ b/ggml/src/ggml-cuda/u4.cu
 @@ -56,10 +56,10 @@ struct u4_kernel {
@@ -340,7 +340,7 @@ index 7770f43..a067a9f 100644
              break;
          }
 diff --git a/ggml/src/ggml-cuda/u4.cuh b/ggml/src/ggml-cuda/u4.cuh
-index ecd2813..6464712 100644
+index ecd281310b523a4d7b94454144a2512141e8c402..646471203380bbcc257e31e96338377dc96f65ce 100644
 --- a/ggml/src/ggml-cuda/u4.cuh
 +++ b/ggml/src/ggml-cuda/u4.cuh
 @@ -39,6 +39,7 @@ struct ggml_cuda_u4_plan {
@@ -352,7 +352,7 @@ index ecd2813..6464712 100644
      int   last           = 0; // last node
      int   nu   = 0;           // units of 256 values per column
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index f0798f0..6a45aa2 100644
+index f0798f087f4ef3b6a47a55e80abecf34dfbd8b8f..6a45aa2eff1572cb0bed2240312831084f0fadd1 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -948,6 +948,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
@@ -378,10 +378,10 @@ index f0798f0..6a45aa2 100644
      ggml_set_op_params_i32(logits, 2, units);
      ggml_set_op_params_i32(a, 3, units);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 5e002d9..273fe65 100644
+index 951332e408a1a63f9809e55c91ddc5977f82ad9a..761606d34eb3db6644f1a2937e1fe74384aab219 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4390,6 +4390,14 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+@@ -4493,6 +4493,14 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
      inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
      inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
  
@@ -397,7 +397,7 @@ index 5e002d9..273fe65 100644
  }
  
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 2a78d3d..2d8cfa7 100644
+index 2a78d3d8c2e0f44bc6a78024db5c0496c8e5054f..2d8cfa7b029f1cb4736ff2d5e9566863aa9ba1f2 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -1474,8 +1474,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
@@ -456,7 +456,7 @@ index 2a78d3d..2d8cfa7 100644
                  size_done += n_size;
                  continue;
 diff --git a/src/llama-q4u.h b/src/llama-q4u.h
-index 0593e42..f536faa 100644
+index 0593e425d39300db2cad83a3b1f9e41623066ede..f536faac844b1ed954e14dd6dd44bfbd5f8ddeaf 100644
 --- a/src/llama-q4u.h
 +++ b/src/llama-q4u.h
 @@ -69,3 +69,45 @@ static inline void q4u_from_q4k(const uint8_t * data, int64_t nu, int64_t n_grou
@@ -506,15 +506,15 @@ index 0593e42..f536faa 100644
 +    });
 +}
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
-index 07dc510..1aa7f76 100644
+index 0acfba7c5e81639d3f33a28e6d0b7420d7fbcf9e..99b1fa63965f770c6d61ed6d90493ce48ade6f0d 100644
 --- a/src/models/dflash2.cpp
 +++ b/src/models/dflash2.cpp
-@@ -285,7 +285,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+@@ -289,7 +289,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
+     if (is_block) {
+         // only for the type and width this was measured with, one block, and if nobody else reads the logits
+         const ggml_tensor * w = get_lm_head(*this, model);
+-        const bool partial = (ggml_draftopt() & 256) && w->type == GGML_TYPE_Q4_U && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
++        const bool partial = (ggml_draftopt() & 256) && (w->type == GGML_TYPE_Q4_U || w->type == GGML_TYPE_Q4_US) && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
+             res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w;
  
-     // only for the type and width this was measured with, one block, and if nobody else reads the logits
-     const ggml_tensor * w = get_lm_head(*this, model);
--    const bool partial = (ggml_draftopt() & 256) && w->type == GGML_TYPE_Q4_U && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
-+    const bool partial = (ggml_draftopt() & 256) && (w->type == GGML_TYPE_Q4_U || w->type == GGML_TYPE_Q4_US) && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
-         res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w;
- 
-     build_dflash2_selector(*this, model, inp_tokens, partial);
+         build_dflash2_selector(*this, model, inp_tokens, partial);
