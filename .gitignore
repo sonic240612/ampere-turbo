@@ -17,6 +17,7 @@ ampere_totals.json
 
 # Temporary build & scratch directories
 /.tmp/
+/target/
 build/
 build-*/
 *.exe

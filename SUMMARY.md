@@ -266,3 +266,35 @@ Advance the pinned `ggml-org/llama.cpp` submodule from `4d2408eae12dd2c937c6ee5d
 - Rebuilt `llama.cpp/build-z7/bin/llama-server.exe` via Ninja + CUDA 13.2 + MSVC 19.44 (`CMAKE_CUDA_ARCHITECTURES=86`, `MTMD_VIDEO=ON`, 0 errors; OpenSSL not found in environment so HTTPS client disabled).
 - `llama-server.exe --version`: `version: 1.2.0-dev (build 409, commit 2fead039f)`.
 - Live smoke test (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, `-c 8192 -ctk q8_0 -ctv q8_0`, `AMPERE_PREFILL_BITS=8`, `AMPERE_SPARSE_PREFILL=0`, `AMPERE_BLOCK_KV=1`): `/health` OK, prompt `"2 + 2 ="` returned `' 4\n2 + 2 = 4\n2 + 2 ='` (16 tokens), server exited cleanly.
+
+---
+
+## v2 Renewal — Phase 1: Rust Cargo Workspace & Single Binary (`v2` branch)
+
+### Goal
+- Execute Option A of the `ampere-turbo` v2 renewal on a dedicated `v2` branch: replace `serve/server.py` with a 4-crate Rust Cargo workspace compiling to a single native binary (`ampere-turbo.exe`) with 100% API/SSE/Web UI parity, native NVML telemetry, Win32 Job Object lifecycle enforcement, GGUF header inspection (`muse-glimmer` / `qwen4exp`), and an `EngineBackend` trait boundary for Phase 2 (`libllama`/`libmtmd` FFI).
+
+### Changes
+- Created branch `v2` from `main` (`a0fcedc`) and added `/target/` to `.gitignore`.
+- Created workspace `Cargo.toml` and 4 crates:
+  - `crates/ampere-core`: `AmpereConfig`/`ModelConfig` (forward-compatible `n_gpu_layers`, `extra_args`), pure-Rust GGUF v2/v3 header parser, `LogRing`, `RequestMonitor`, `Totals`, dynamic reasoning budget, FFmpeg detection & video request normalizer.
+  - `crates/ampere-engine`: `EngineBackend` trait, `WindowsJob` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `HardwareSampler` (NVML primary via `nvml-wrapper`, `nvidia-smi` fallback, Windows CPU/RAM), `LlamaServerBackend` with dual stdout/stderr pipe readers and 1 Hz `/health`/`/props`/`/slots` poller.
+  - `crates/ampere-server`: `axum` 0.7 router with all dashboard/API/SSE/proxy routes, `rust-embed` integration for `serve/web` (with `AMPERE_WEB_DEV_DIR` override), streaming SSE proxy with `Drop`-safe monitor finalization.
+  - `crates/ampere-cli`: `ampere-turbo.exe` (`serve`, `doctor`, `models` subcommands).
+- Added `build-v2.bat`, `run-v2-lazy.bat`, and `AGENTS.md`. Existing v1 `.bat` files and `serve/server.py` were left untouched.
+
+### Verification Results
+- `cargo test --workspace`: compiled with 0 errors and 0 warnings; **7/7 unit tests passed** (including real `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` header inspection).
+- `cargo build --release -p ampere-cli`: succeeded (`target/release/ampere-turbo.exe`, `8,779,776` bytes).
+- `ampere-turbo.exe doctor --config ampere_config.json`: exit code `0`, `telemetry: source=nvml driver=610.88 cuda=13.3`, `NVIDIA GeForce RTX 3090 (sm=8.6)`, `llama-server: OK`, `ffmpeg (video): OK`, all 4 configured GGUF headers parsed (`muse-glimmer` / `qwen35`), `doctor: no problems found`.
+- `ampere-turbo.exe models --config ampere_config.json`: exit code `0`.
+- Live E2E test (`127.0.0.1:18080`, backend `18081`, `--lazy`, isolated `--totals-file` in `%TEMP%`):
+  - HTTP 200 on `/`, `/web/app.js`, `/api-monitor`, `/health`, `/v1/models`, `/metrics`, `/props`, `/api/logs`, `/api/monitor`.
+  - `/metrics` reported live NVML telemetry (`source=nvml`, `NVIDIA GeForce RTX 3090`, `mem_total=25769803776`).
+  - `/api/state/stream` and `/api/logs/stream` emitted valid SSE frames.
+  - Loaded `loyal-6gb-chips-q8` via `POST /v1/load`; non-streaming chat returned `4` (`completion_tokens=2`), streaming chat returned HTTP 200 with `[DONE]`, `/api/monitor` captured 2/2 completed records (`in_flight=0`).
+  - Forced termination (`Stop-Process -Force`) left `remaining_llama_server=0`, `remaining_ampere_turbo=0`, VRAM `1301 MiB` (Win32 Job Object cleanup verified).
+
+### Next Steps
+- Phase 2: Extract custom CUDA kernels from `patches/` into `kernels/sm86/`, build `ampere-ffi` direct `libllama`/`libmtmd` bindings, implement lazy `mmproj` vision loading, and add Glimmer `EOM Guard`.
+- Phase 3: Integrate `W4A8` 1-shot INT8 unpack + `cuBLAS INT8` prefill, GPU Top-K / 1-pass argmax, and DFlash-2 `SVD512` shortlist LM-head with `spill 0 B` audits.
