@@ -1,0 +1,5 @@
+# Exclude ported Basalt web console assets & bundled libraries (marked.js, i18n) from GitHub language stats
+serve/web/** linguist-vendored
+
+# Mark layered upstream patches as generated so PR diffs stay concise
+patches/** linguist-generated
