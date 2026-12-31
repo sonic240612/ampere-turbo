@@ -42,6 +42,8 @@ if not exist "%ROOT%\llama.cpp\CMakeLists.txt" (
   -DCMAKE_BUILD_TYPE=Release ^
   -DGGML_CUDA=ON ^
   -DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCH% ^
+  -DAMPERE_KERNELS_DIR="%ROOT%\kernels\sm86" ^
+  -DAMPERE_BRIDGE_DIR="%ROOT%\crates\ampere-ffi\bridge" ^
   -DCMAKE_POLICY_DEFAULT_CMP0141=NEW ^
   -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded ^
   -DCMAKE_C_FLAGS_DEBUG="/MDd /Z7 /Ob0 /Od" ^
@@ -49,5 +51,5 @@ if not exist "%ROOT%\llama.cpp\CMakeLists.txt" (
   -DCMAKE_CUDA_FLAGS_INIT="-Xcompiler=/Z7"
 if errorlevel 1 exit /b %errorlevel%
 
-"%CMAKE%" --build "%BDIR%" --target llama-server -j %JOBS%
+"%CMAKE%" --build "%BDIR%" --target llama-server ampere-bridge -j %JOBS%
 exit /b %errorlevel%

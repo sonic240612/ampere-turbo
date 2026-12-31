@@ -1,0 +1,12 @@
+[package]
+name = "ampere-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+libloading.workspace = true
+tokio.workspace = true
+windows-sys.workspace = true

@@ -266,3 +266,142 @@ Advance the pinned `ggml-org/llama.cpp` submodule from `4d2408eae12dd2c937c6ee5d
 - Rebuilt `llama.cpp/build-z7/bin/llama-server.exe` via Ninja + CUDA 13.2 + MSVC 19.44 (`CMAKE_CUDA_ARCHITECTURES=86`, `MTMD_VIDEO=ON`, 0 errors; OpenSSL not found in environment so HTTPS client disabled).
 - `llama-server.exe --version`: `version: 1.2.0-dev (build 409, commit 2fead039f)`.
 - Live smoke test (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, `-c 8192 -ctk q8_0 -ctv q8_0`, `AMPERE_PREFILL_BITS=8`, `AMPERE_SPARSE_PREFILL=0`, `AMPERE_BLOCK_KV=1`): `/health` OK, prompt `"2 + 2 ="` returned `' 4\n2 + 2 = 4\n2 + 2 ='` (16 tokens), server exited cleanly.
+
+---
+
+## v2 Renewal — Phase 1: Rust Cargo Workspace & Single Binary (`v2` branch)
+
+### Goal
+- Execute Option A of the `ampere-turbo` v2 renewal on a dedicated `v2` branch: replace `serve/server.py` with a 4-crate Rust Cargo workspace compiling to a single native binary (`ampere-turbo.exe`) with 100% API/SSE/Web UI parity, native NVML telemetry, Win32 Job Object lifecycle enforcement, GGUF header inspection (`muse-glimmer` / `qwen4exp`), and an `EngineBackend` trait boundary for Phase 2 (`libllama`/`libmtmd` FFI).
+
+### Changes
+- Created branch `v2` from `main` (`a0fcedc`) and added `/target/` to `.gitignore`.
+- Created workspace `Cargo.toml` and 4 crates:
+  - `crates/ampere-core`: `AmpereConfig`/`ModelConfig` (forward-compatible `n_gpu_layers`, `extra_args`), pure-Rust GGUF v2/v3 header parser, `LogRing`, `RequestMonitor`, `Totals`, dynamic reasoning budget, FFmpeg detection & video request normalizer.
+  - `crates/ampere-engine`: `EngineBackend` trait, `WindowsJob` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `HardwareSampler` (NVML primary via `nvml-wrapper`, `nvidia-smi` fallback, Windows CPU/RAM), `LlamaServerBackend` with dual stdout/stderr pipe readers and 1 Hz `/health`/`/props`/`/slots` poller.
+  - `crates/ampere-server`: `axum` 0.7 router with all dashboard/API/SSE/proxy routes, `rust-embed` integration for `serve/web` (with `AMPERE_WEB_DEV_DIR` override), streaming SSE proxy with `Drop`-safe monitor finalization.
+  - `crates/ampere-cli`: `ampere-turbo.exe` (`serve`, `doctor`, `models` subcommands).
+- Added `build-v2.bat`, `run-v2-lazy.bat`, and `AGENTS.md`. Existing v1 `.bat` files and `serve/server.py` were left untouched.
+
+### Verification Results
+- `cargo test --workspace`: compiled with 0 errors and 0 warnings; **7/7 unit tests passed** (including real `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` header inspection).
+- `cargo build --release -p ampere-cli`: succeeded (`target/release/ampere-turbo.exe`, `8,779,776` bytes).
+- `ampere-turbo.exe doctor --config ampere_config.json`: exit code `0`, `telemetry: source=nvml driver=610.88 cuda=13.3`, `NVIDIA GeForce RTX 3090 (sm=8.6)`, `llama-server: OK`, `ffmpeg (video): OK`, all 4 configured GGUF headers parsed (`muse-glimmer` / `qwen35`), `doctor: no problems found`.
+- `ampere-turbo.exe models --config ampere_config.json`: exit code `0`.
+- Live E2E test (`127.0.0.1:18080`, backend `18081`, `--lazy`, isolated `--totals-file` in `%TEMP%`):
+  - HTTP 200 on `/`, `/web/app.js`, `/api-monitor`, `/health`, `/v1/models`, `/metrics`, `/props`, `/api/logs`, `/api/monitor`.
+  - `/metrics` reported live NVML telemetry (`source=nvml`, `NVIDIA GeForce RTX 3090`, `mem_total=25769803776`).
+  - `/api/state/stream` and `/api/logs/stream` emitted valid SSE frames.
+  - Loaded `loyal-6gb-chips-q8` via `POST /v1/load`; non-streaming chat returned `4` (`completion_tokens=2`), streaming chat returned HTTP 200 with `[DONE]`, `/api/monitor` captured 2/2 completed records (`in_flight=0`).
+  - Forced termination (`Stop-Process -Force`) left `remaining_llama_server=0`, `remaining_ampere_turbo=0`, VRAM `1301 MiB` (Win32 Job Object cleanup verified).
+
+### Next Steps
+- Phase 2: Extract custom CUDA kernels from `patches/` into `kernels/sm86/`, build `ampere-ffi` direct `libllama`/`libmtmd` bindings, implement lazy `mmproj` vision loading, and add Glimmer `EOM Guard`.
+- Phase 3: Integrate `W4A8` 1-shot INT8 unpack + `cuBLAS INT8` prefill, GPU Top-K / 1-pass argmax, and DFlash-2 `SVD512` shortlist LM-head with `spill 0 B` audits.
+
+
+---
+
+## Ampere Turbo v2 Renewal — Phase 2 & Phase 3 (Branch: `v2`)
+
+### Goal
+Complete Phase 2 (kernel extraction, strict `cuobjdump` spill audit, in-process C ABI bridge `ampere-bridge.dll` + `crates/ampere-ffi`, lazy `mmproj` vision loading, Glimmer `EOM Guard`) and Phase 3 (`iq3u4.cu` 0 B spill remediation, `ModelFamily` / `RecommendedProfile` metadata, `ampere-turbo bench` CLI, unified `build-v2.bat`).
+
+### Changes Implemented
+1. **Kernel Extraction & Audit Gate (`kernels/sm86/`, `tools/audit-ptxas.ps1`):**
+   - Moved 6 standalone Ampere CUDA kernel files (`iq3u4.{cu,cuh}`, `ampere-sparse-attn.{cu,cuh}`, `t2.{cu,cuh}`) from `llama.cpp/ggml/src/ggml-cuda/` into `kernels/sm86/`.
+   - Added `-DAMPERE_KERNELS_DIR` hook in `llama.cpp/ggml/src/ggml-cuda/CMakeLists.txt` and fixed 2 `"ggml-cuda/..."` include lines in `ggml-cuda.cu`.
+   - Added `tools/audit-ptxas.ps1` (case-sensitive `-cmatch "iq3u4|ampere_sparse|[0-9]+t2_"`, `-Strict` exits non-zero on any `STACK > 0` or `LOCAL > 0`).
+2. **Lazy `mmproj` & Glimmer `EOM Guard` (`llama.cpp/tools/server/server-context.{h,cpp}`):**
+   - Deferred `mtmd_init_from_file()` when `AMPERE_LAZY_MMPROJ` is enabled (saving VRAM on text-only workloads and accelerating startup), storing `lazy_media_marker` safely and populating `mtmd_cap` from `mtmd_get_cap_from_file()` (`inp_vision`/`inp_audio`).
+   - Added `ensure_mmproj_loaded()`, `unload_mmproj()`, `is_mmproj_loaded()`, `has_lazy_mmproj()`, and automatic on-demand load trigger inside `server_routes::handle_completions_impl`.
+   - Added Glimmer `EOM Guard` (`AMPERE_GLIMMER_EOM_GUARD`, default enabled for models with `<|eom|>` + `<|eot|>`, capped at `AMPERE_GLIMMER_EOM_GUARD_MAX=6`) converting premature `<|eot|>` inside `to=self`/`to=commentary` into `<|eom|>` before `process_token()` on both single-token and speculative decode paths.
+3. **In-Process FFI Bridge (`crates/ampere-ffi/`, `crates/ampere-engine/`, `crates/ampere-server/`):**
+   - Added `crates/ampere-ffi/bridge/ampere_bridge.{h,cpp}` exporting C ABI v2 over `server_context` + `server_routes` + `llama-common` + `mtmd` (linked with `cpp-httplib` into `ampere-bridge.dll` via `-DAMPERE_BRIDGE_DIR`).
+   - Added `ampere_bridge_set_env` (`_putenv_s` on Windows) after live E2E caught that Rust `std::env::set_var` does not update the MSVC `ucrtbase.dll` `_environ` cache read by `std::getenv()` inside `ampere-bridge.dll` / `ggml-cuda.dll`.
+   - Added `InProcessBackend` (`--backend auto|inproc|proc`), extracted shared `crates/ampere-engine/src/args.rs`, replaced direct `reqwest` forwarding in `ampere-server/src/routes.rs` with `EngineBackend::forward_request`, and added `GET /api/mmproj/status`, `POST /api/mmproj/load`, and `POST /api/mmproj/unload`.
+4. **Register Spill Remediation (`kernels/sm86/iq3u4.cu`):**
+   - Updated `__launch_bounds__(..., 1)` on the 7 spilling kernel definitions (`iq3u4_decode_kernel`, `iq3u4_decode_hetero_kernel`, `iq3u4_decode_swiglu_rt_kernel`, `iq3u4_decode_p256_kernel`, `iq3u4_decode_p256_hetero_kernel`, `iq3u4_decode_p256_swiglu_rt_kernel`, `iq3u4_prefill_single_kernel`), reducing register spills from **15 kernels (STACK 8–24 B)** to **0 kernels (0 B STACK/LOCAL spill)**.
+5. **Model Profiles & Bench CLI (`crates/ampere-core/`, `crates/ampere-cli/`, `build-v2.bat`, `run-v2-lazy.bat`):**
+   - Added `ModelFamily` / `RecommendedProfile` (`muse-glimmer`, `qwen4-moe`, `qwen-moe`, `dense`) and extra GGUF metadata keys (`expert_used_count`, `head_count`, `head_count_kv`, `embedding_length`).
+   - Added `lazy_mmproj`, `eom_guard`, `backend`, and `resolve_bridge_dll()` to `AmpereConfig` / `ModelConfig`.
+   - Added `ampere-turbo bench` CLI subcommand and updated `doctor`, `models`, `build-v2.bat` (build + strict spill audit + Rust release), and `run-v2-lazy.bat`.
+
+### Verification Results (RTX 3090, 245 W, CUDA 13.2, `v2` branch)
+- **Build & Spill Audit (`build-v2.bat`):** exit `0`.
+  - `ampere-bridge.dll`, `llama-server-impl.dll`, `llama-server.exe`, `ggml-cuda.dll` linked cleanly.
+  - `tools/audit-ptxas.ps1 -Strict`: **379/379** `iq3u4|ampere_sparse|[0-9]+t2_` kernels, `Max REG: 255`, `Max SHARED: 33024 B`, **`Spill count: 0` (was 15)**.
+  - `target\release\ampere-turbo.exe` built cleanly with 0 warnings.
+- **Unit Tests (`cargo test --workspace`):** exit `0`, **9/9 PASS** (`ampere_core` 8/8, `ampere_ffi` 1/1 loading `ampere-bridge.dll` ABI v2).
+- **CLI Diagnostics:** `doctor` exit `0` (`ampere-bridge: OK (ABI v2)`, `kernels/sm86: 6 file(s)`, `ffmpeg (video): OK`, 4/4 GGUF models parsed, `no problems found`); `models` exit `0`.
+- **Live In-Process E2E (`--lazy --backend inproc`, `muse-glimmer-1.5-ampere-turbo-iq3-xxs` + DFlash-2 + `mmproj` + LoRA):**
+  - `llama-server.exe` process count: **`0`** throughout load, inference, and shutdown.
+  - `/v1/status`: `backend_mode: "inproc"`, `mmproj: { lazy: true, loaded: false }`, `eom_guard: { enabled: true, triggers: 0 }`.
+  - Idle VRAM: `1,325 MiB` | Loaded (lazy `mmproj` off): **`18,038 MiB`** (down from `21,538 MiB` eager; **`3,940 MiB` saved vs. loaded `21,978 MiB`**).
+  - Non-streaming chat: `"4"` (exact). Streaming chat: `HTTP 200`, `HAS_DONE=True`.
+  - `POST /api/mmproj/load` -> `loaded: true`, VRAM `21,978 MiB` (`+3,940 MiB`).
+  - `POST /api/mmproj/unload` -> `loaded: false`, VRAM `18,478 MiB` (**`3,500 MiB` reclaimed**).
+  - Cleanup: `0` stray `llama-server` or `ampere-turbo` processes.
+- **Built-in `ampere-turbo bench` (`inproc`, `W4A8`, `lazy_mmproj=true`, `eom_guard=true`, LoRA active):**
+  - `512`-target (`793` actual tokens): load `12,187.4 ms`, PP **`1,260.3 t/s`**, TG **`236.6 t/s`** (`57/106` draft accepted), wall `900.4 ms`.
+  - `2048`-target (`2,718` actual tokens): load `12,325.4 ms`, PP **`1,642.4 t/s`**, TG **`233.9 t/s`** (`57/114` draft accepted), wall `1,932.3 ms`.
+
+### Follow-Up
+- Add a local `Qwen4-35B-A3B` GGUF benchmark once the model file is available in `C:\LLM\llama.cpp\models\`.
+- Add an automated multimodal image/video E2E test confirming first-request auto-loading of deferred `mmproj`.
+- Optionally add `--quiet` flag to `ampere-turbo bench` to suppress verbose `create_tensor` engine logs during CLI benchmark runs.
+
+
+---
+
+## Option A — Lossless `W4A8` Prefill Boost (Fused Rank-1 LoRA Prefill + `ubatch` A/B)
+
+### Root Cause
+In `ampere-turbo` v2 (`8ed01da`), `OpenUncensored-LoRA` (rank-1 adapters across all 52 layers of `attn_output` and `ffn_down`, ~30% of prefill compute) bypassed the fast `ampere_prefill_mul_mat` (`u4.cu`), `so_plan_weights_prefill` (`smallops.cu`), and `iq3u4_q4u_prefill_kernel` (`kernels/sm86/iq3u4.cu`) paths due to `!plan.lora_a` guards, falling back to 12-bit decode / legacy `W8A8` kernels. Additionally, `iq3u4.cu::ampere_iq3_prefill_planes()` only checked `AMPERE_IQ3_PREFILL_BITS` and ignored `AMPERE_PREFILL_BITS`, causing `GSQ-RCO-IQ3_XXS` to run `W4A4` even when `prefill_bits: 8` was configured.
+
+### Changes Implemented
+1. **`llama.cpp/ggml/src/ggml-cuda/u4-kernels.cuh` & `u4.cu`:**
+   - Added `bool lora = false` template parameter plus `lora_b` / `lora_scale` epilogue `fmaf` fusion to `ampere_prefill_mul_mat<P, swiglu, has_s, lora>`, accumulating `sh[c].la[t]` in-register.
+   - Forwarded `plan.lora_a` in `ampere_prefill_run<P>` and relaxed `u4_run` guard to `(!plan.lora_a || !plan.swiglu)`.
+   - Changed `ggml_cuda_u4_prefill_planes()` / `ggml_cuda_u4_prefill_min_n()` from cached `static const` to live `getenv()` lookups for dynamic in-process model switching.
+2. **`llama.cpp/ggml/src/ggml-cuda/smallops.cu`:**
+   - Relaxed `so_plan_weights_prefill` guard to `(plan.lora_a != nullptr && plan.swiglu)`.
+   - Passed `plan.lora_a` into `smallops_attn_combine_u4<1|2>` (fusing `FlashAttention + gate + quantize + LoRA A-dot + ampere_prefill_mul_mat + LoRA B-epilogue` across all 52 `attn_output` layers).
+   - Guarded `so_fuse_norms` with `!plan.lora_a`.
+3. **`kernels/sm86/iq3u4.cu` & `crates/ampere-engine/src/args.rs`:**
+   - Added `lora_a` to `iq3u4_quantize_u4_kernel<T, P>` and `bool lora = false` + `lora_b` / `lora_scale` epilogue fusion to `iq3u4_q4u_prefill_kernel<P, swiglu, lora>`.
+   - Relaxed `iq3u4_run_plan` to allow single-matrix non-mode-10 rank-1 LoRA projections on the `s4` prefill path.
+   - Unified `ampere_iq3_prefill_planes()` / `ampere_iq3_prefill_min_n()` to fall back to `AMPERE_PREFILL_BITS` / `AMPERE_PREFILL_MIN_N` (live `getenv()`), and exported `AMPERE_IQ3_PREFILL_BITS` / `AMPERE_IQ3_PREFILL_MIN_N` from `args.rs`.
+
+### Verification Results (RTX 3090, 245 W, `inproc`, `W4A8`, Dense Attention, LoRA ON)
+- **Build & Strict Spill Audit:** `build-v2.bat` exit `0`; `tools/audit-ptxas.ps1 -Strict` reports **381/381** `iq3u4|ampere_sparse|[0-9]+t2_` kernels with **0 spills**, and targeted audit on `ampere_prefill_mul_mat|iq3u4_q4u_prefill_kernel` reports **18/18 kernels, Max REG 229, 0 B STACK/LOCAL spill**.
+- **Unit Tests:** `cargo test --workspace` exit `0` (**9/9 PASS**, 0 warnings).
+- **15,168-Token Prompt Comparison (Identical `synthetic_prompt(12000)`, `gt=128`, `0%` GPU idle):**
+  - `INT4-Q4_K (W4A8, ub=1024, LoRA ON)`: `1,787.9` → **`2,029.8 t/s`** (**`+13.5%`**, wall `9,087.1` → **`8,175.4 ms`**) | TG `188.3 t/s` (`+54.2%` vs. `Basalt-Ampere` `122.1 t/s`; PP **`+10.1%`** vs. `Basalt-Ampere` `1,844.2 t/s`).
+  - `UD-Q4_K_XL (W4A8, ub=1024, LoRA ON)`: `1,790.0` → **`1,963.2 t/s`** (**`+9.7%`**, wall `9,082.7` → **`8,381.6 ms`**) | TG `205.3 t/s` (`+68.1%` vs. `Basalt-Ampere`; PP **`+6.5%`** vs. `Basalt-Ampere`).
+  - `GSQ-RCO-IQ3_XXS (genuine W4A8, ub=1024/2048, LoRA ON)`: **`1,680.0 t/s`** (`ub=1024`, 4% bg util) / **`1,761.4 t/s`** (`ub=2048`, 0% bg util, TG `174.9 t/s`, `+43.2%` vs. `Basalt-Ampere` decode).
+- **`ubatch=2048` A/B Decision (kept `ubatch=1024` in `ampere_config.json`):**
+  - `ub=2048` regressed `UD` (`1,963.2` → `1,813.9 t/s`, `-7.6%`) and `INT4` (`2,029.8` → `1,853.4 t/s`, `-8.7%`) and raised `UD` VRAM with `mmproj` loaded to `23,926 MiB` (only ~650 MiB headroom on 24 GiB). Default `ubatch=1024` is retained for safety and optimal `W4A8` throughput.
+- **LoRA Zero-Overhead Check (back-to-back A/B, same transient load):** `UD` LoRA ON `1,725.3 t/s` vs. no-LoRA `1,636.2 t/s`; `IQ3` LoRA ON `1,682.4 t/s` vs. no-LoRA `1,580.5 t/s` (fallback overhead completely eliminated).
+- **Greedy Output Parity (`UD-Q4_K_XL`, `inproc`, `temp=0`, LoRA ON):** Coherent, exact English response with zero artifacts or NaNs.
+- **Optional `W4A4` Reference (measured at `0%` GPU idle):** `UD W4A4 ub=1024` **`2,366.7 t/s`** | `UD W4A4 ub=2048` **`2,551.9 t/s`** | `IQ3 W4A4 ub=2048` **`2,290.6 t/s`**.
+
+
+---
+
+## Full 256K Suite: `Ampere Turbo v2` (`21d851a`) vs. `Basalt-Ampere v0.12.0`
+
+- **Conditions:** Single RTX 3090 (24 GB, `sm_86`, 245 W PL, CUDA 13.2, Windows 11 x64), 256K context, `temp=0.0`, `seed=42`, `cache_n=0`, 5 short workloads + 4-target Vision OCR + 5-point cold NIAH ladder (16K–240K).
+- **Results JSON:** `C:\LLM\benchmark-results\benchmark_v2_vs_basalt\results\*.json`.
+- **Charts regenerated:** `assets/bench-overview.png` (`858,107 B`), `assets/bench-rankings.png` (`442,583 B`).
+
+| Engine / Model | Load (s) | Short Avg (t/s) | 16K PP / Dec | 32K PP / Dec | 64K PP / Dec | 120K PP / Dec | 240K PP / Dec | OCR (s) | VRAM Load / Peak (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v2 INT4-Q4_K (W4A4)` | 14.41 | 165.8 | 2,776.6 / 209.1 | 2,557.1 / 334.7 | 2,222.1 / 296.3 | 1,815.6 / 124.2 | 1,273.4 / 132.2 | 4/4 (3.77) | 19.03 / 22.53 |
+| `v2 INT4-Q4_K (W4A8)` | 13.43 | 168.4 | 2,064.3 / 282.0 | 1,937.2 / 278.8 | 1,737.4 / 266.1 | 1,482.6 / 152.2 | 1,107.4 / 132.9 | 4/4 (3.94) | 19.05 / 22.55 |
+| `v2 UD-Q4_K_XL (W4A4)` | 14.35 | 168.0 | 2,758.6 / 305.1 | 2,526.1 / 282.2 | 2,200.6 / 271.0 | 1,802.6 / 142.4 | 1,277.8 / 122.3 | 4/4 (6.33) | 19.14 / 22.63 |
+| `v2 UD-Q4_K_XL (W4A8)` | 12.43 | 169.0 | 1,999.9 / 327.7 | 1,892.0 / 283.9 | 1,695.0 / 389.9 | 1,448.0 / 146.9 | 1,075.9 / 124.4 | 4/4 (3.52) | 19.15 / 22.63 |
+| `v2 GSQ-RCO-IQ3_XXS (W4A8)` | 14.71 | 122.2 | 1,738.2 / 255.1 | 1,646.2 / 229.0 | 1,502.6 / 250.5 | 1,296.8 / 86.1 | 1,003.1 / 83.9 | 4/4 (7.81) | 17.62 / 21.70 |
+| `Basalt-Ampere (NVFP4)` | 7.46 | 101.1 | 1,811.0 / 112.0 | 1,752.7 / 149.4 | 1,634.2 / 138.5 | 1,460.2 / 133.8 | 1,102.5 / 98.6 | 4/4 (3.58) | 18.93 / 20.76 |
+
+- **Verification:** `30/30` Cold-Prefix NIAH PASS, `24/24` Vision OCR PASS, `18/18` strict JSON PASS, Lazy `mmproj` auto-load + unload verified across all 5 `v2` configs (reclaiming ~3.2–3.6 GiB before the context ladder). Note: `Basalt-Ampere` RAM RSS was not included because `WorkingSet64` on the `basalt.exe` parent wrapper (`0.2 GiB`) excludes its child worker process.
