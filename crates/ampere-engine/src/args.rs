@@ -24,6 +24,8 @@ pub fn build_llama_args(
         ("GGML_CUDA_U4_PREFETCH".to_string(), m.u4_prefetch.to_string()),
         ("AMPERE_PREFILL_BITS".to_string(), m.prefill_bits.to_string()),
         ("AMPERE_PREFILL_MIN_N".to_string(), m.prefill_min_n.to_string()),
+        ("AMPERE_IQ3_PREFILL_BITS".to_string(), m.prefill_bits.to_string()),
+        ("AMPERE_IQ3_PREFILL_MIN_N".to_string(), m.prefill_min_n.to_string()),
         (
             "AMPERE_LAZY_MMPROJ".to_string(),
             if m.lazy_mmproj { "1" } else { "0" }.to_string(),

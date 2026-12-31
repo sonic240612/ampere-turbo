@@ -350,3 +350,38 @@ Complete Phase 2 (kernel extraction, strict `cuobjdump` spill audit, in-process 
 - Add a local `Qwen4-35B-A3B` GGUF benchmark once the model file is available in `C:\LLM\llama.cpp\models\`.
 - Add an automated multimodal image/video E2E test confirming first-request auto-loading of deferred `mmproj`.
 - Optionally add `--quiet` flag to `ampere-turbo bench` to suppress verbose `create_tensor` engine logs during CLI benchmark runs.
+
+
+---
+
+## Option A — Lossless `W4A8` Prefill Boost (Fused Rank-1 LoRA Prefill + `ubatch` A/B)
+
+### Root Cause
+In `ampere-turbo` v2 (`8ed01da`), `OpenUncensored-LoRA` (rank-1 adapters across all 52 layers of `attn_output` and `ffn_down`, ~30% of prefill compute) bypassed the fast `ampere_prefill_mul_mat` (`u4.cu`), `so_plan_weights_prefill` (`smallops.cu`), and `iq3u4_q4u_prefill_kernel` (`kernels/sm86/iq3u4.cu`) paths due to `!plan.lora_a` guards, falling back to 12-bit decode / legacy `W8A8` kernels. Additionally, `iq3u4.cu::ampere_iq3_prefill_planes()` only checked `AMPERE_IQ3_PREFILL_BITS` and ignored `AMPERE_PREFILL_BITS`, causing `GSQ-RCO-IQ3_XXS` to run `W4A4` even when `prefill_bits: 8` was configured.
+
+### Changes Implemented
+1. **`llama.cpp/ggml/src/ggml-cuda/u4-kernels.cuh` & `u4.cu`:**
+   - Added `bool lora = false` template parameter plus `lora_b` / `lora_scale` epilogue `fmaf` fusion to `ampere_prefill_mul_mat<P, swiglu, has_s, lora>`, accumulating `sh[c].la[t]` in-register.
+   - Forwarded `plan.lora_a` in `ampere_prefill_run<P>` and relaxed `u4_run` guard to `(!plan.lora_a || !plan.swiglu)`.
+   - Changed `ggml_cuda_u4_prefill_planes()` / `ggml_cuda_u4_prefill_min_n()` from cached `static const` to live `getenv()` lookups for dynamic in-process model switching.
+2. **`llama.cpp/ggml/src/ggml-cuda/smallops.cu`:**
+   - Relaxed `so_plan_weights_prefill` guard to `(plan.lora_a != nullptr && plan.swiglu)`.
+   - Passed `plan.lora_a` into `smallops_attn_combine_u4<1|2>` (fusing `FlashAttention + gate + quantize + LoRA A-dot + ampere_prefill_mul_mat + LoRA B-epilogue` across all 52 `attn_output` layers).
+   - Guarded `so_fuse_norms` with `!plan.lora_a`.
+3. **`kernels/sm86/iq3u4.cu` & `crates/ampere-engine/src/args.rs`:**
+   - Added `lora_a` to `iq3u4_quantize_u4_kernel<T, P>` and `bool lora = false` + `lora_b` / `lora_scale` epilogue fusion to `iq3u4_q4u_prefill_kernel<P, swiglu, lora>`.
+   - Relaxed `iq3u4_run_plan` to allow single-matrix non-mode-10 rank-1 LoRA projections on the `s4` prefill path.
+   - Unified `ampere_iq3_prefill_planes()` / `ampere_iq3_prefill_min_n()` to fall back to `AMPERE_PREFILL_BITS` / `AMPERE_PREFILL_MIN_N` (live `getenv()`), and exported `AMPERE_IQ3_PREFILL_BITS` / `AMPERE_IQ3_PREFILL_MIN_N` from `args.rs`.
+
+### Verification Results (RTX 3090, 245 W, `inproc`, `W4A8`, Dense Attention, LoRA ON)
+- **Build & Strict Spill Audit:** `build-v2.bat` exit `0`; `tools/audit-ptxas.ps1 -Strict` reports **381/381** `iq3u4|ampere_sparse|[0-9]+t2_` kernels with **0 spills**, and targeted audit on `ampere_prefill_mul_mat|iq3u4_q4u_prefill_kernel` reports **18/18 kernels, Max REG 229, 0 B STACK/LOCAL spill**.
+- **Unit Tests:** `cargo test --workspace` exit `0` (**9/9 PASS**, 0 warnings).
+- **15,168-Token Prompt Comparison (Identical `synthetic_prompt(12000)`, `gt=128`, `0%` GPU idle):**
+  - `INT4-Q4_K (W4A8, ub=1024, LoRA ON)`: `1,787.9` → **`2,029.8 t/s`** (**`+13.5%`**, wall `9,087.1` → **`8,175.4 ms`**) | TG `188.3 t/s` (`+54.2%` vs. `Basalt-Ampere` `122.1 t/s`; PP **`+10.1%`** vs. `Basalt-Ampere` `1,844.2 t/s`).
+  - `UD-Q4_K_XL (W4A8, ub=1024, LoRA ON)`: `1,790.0` → **`1,963.2 t/s`** (**`+9.7%`**, wall `9,082.7` → **`8,381.6 ms`**) | TG `205.3 t/s` (`+68.1%` vs. `Basalt-Ampere`; PP **`+6.5%`** vs. `Basalt-Ampere`).
+  - `GSQ-RCO-IQ3_XXS (genuine W4A8, ub=1024/2048, LoRA ON)`: **`1,680.0 t/s`** (`ub=1024`, 4% bg util) / **`1,761.4 t/s`** (`ub=2048`, 0% bg util, TG `174.9 t/s`, `+43.2%` vs. `Basalt-Ampere` decode).
+- **`ubatch=2048` A/B Decision (kept `ubatch=1024` in `ampere_config.json`):**
+  - `ub=2048` regressed `UD` (`1,963.2` → `1,813.9 t/s`, `-7.6%`) and `INT4` (`2,029.8` → `1,853.4 t/s`, `-8.7%`) and raised `UD` VRAM with `mmproj` loaded to `23,926 MiB` (only ~650 MiB headroom on 24 GiB). Default `ubatch=1024` is retained for safety and optimal `W4A8` throughput.
+- **LoRA Zero-Overhead Check (back-to-back A/B, same transient load):** `UD` LoRA ON `1,725.3 t/s` vs. no-LoRA `1,636.2 t/s`; `IQ3` LoRA ON `1,682.4 t/s` vs. no-LoRA `1,580.5 t/s` (fallback overhead completely eliminated).
+- **Greedy Output Parity (`UD-Q4_K_XL`, `inproc`, `temp=0`, LoRA ON):** Coherent, exact English response with zero artifacts or NaNs.
+- **Optional `W4A4` Reference (measured at `0%` GPU idle):** `UD W4A4 ub=1024` **`2,366.7 t/s`** | `UD W4A4 ub=2048` **`2,551.9 t/s`** | `IQ3 W4A4 ub=2048` **`2,290.6 t/s`**.

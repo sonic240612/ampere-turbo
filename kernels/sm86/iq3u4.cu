@@ -2851,6 +2851,7 @@ template <typename T, int P>
 static __global__ void __launch_bounds__(256) iq3u4_quantize_u4_kernel(
         const T * __restrict__ x,
         const int64_t x_stride,
+        const float * __restrict__ lora_a,
         u4_act<P> * __restrict__ act,
         const int nu,
         const int ncg,
@@ -2872,7 +2873,7 @@ static __global__ void __launch_bounds__(256) iq3u4_quantize_u4_kernel(
             }
         }
     }
-    u4_store<P>(v, nullptr, act, u, c, nu, ncg);
+    u4_store<P>(v, lora_a, act, u, c, nu, ncg);
 }
 
 template <int MODE>
@@ -3166,13 +3167,15 @@ static void dispatch_unpack_to_q4u(
     }
 }
 
-// Unified Q4_U-format prefill GEMM (EXACT ampere_prefill_mul_mat inner loop, 4 instantiations total).
-template <int P, bool swiglu>
+// Unified Q4_U-format prefill GEMM (EXACT ampere_prefill_mul_mat inner loop).
+template <int P, bool swiglu, bool lora = false>
 static __global__ void __launch_bounds__(256) iq3u4_q4u_prefill_kernel(
         const char * __restrict__ w0,
         const char * __restrict__ w1,
         const u4_act<P> * __restrict__ act,
         float * __restrict__ dst,
+        const float * __restrict__ lora_b,
+        const float lora_scale,
         const int tiles,
         const int nu,
         const int ncol,
@@ -3205,6 +3208,13 @@ static __global__ void __launch_bounds__(256) iq3u4_q4u_prefill_kernel(
             for (int i = 0; i < 4; ++i) {
                 acc_up[c][i] = 0.0f;
             }
+        }
+    }
+    float2 la_acc[8];
+    if constexpr (lora) {
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            la_acc[c] = make_float2(0.0f, 0.0f);
         }
     }
 
@@ -3264,6 +3274,14 @@ static __global__ void __launch_bounds__(256) iq3u4_q4u_prefill_kernel(
             if constexpr (swiglu) {
                 run_tile(xq1, xd1, u, acc_up);
             }
+            if constexpr (lora) {
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const float2 lv = sh[c].la[t];
+                    la_acc[c].x += lv.x;
+                    la_acc[c].y += lv.y;
+                }
+            }
         }
         __syncthreads();
     }
@@ -3272,6 +3290,8 @@ static __global__ void __launch_bounds__(256) iq3u4_q4u_prefill_kernel(
         return;
     }
     const int tok0 = blockIdx.x * 64;
+    const float b0 = lora ? (__ldg(lora_b + tile * 16 + g) * lora_scale) : 0.0f;
+    const float b1 = lora ? (__ldg(lora_b + tile * 16 + g + 8) * lora_scale) : 0.0f;
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         const int col0 = tok0 + c * 8 + 2 * t;
@@ -3283,6 +3303,9 @@ static __global__ void __launch_bounds__(256) iq3u4_q4u_prefill_kernel(
                 if constexpr (swiglu) {
                     f = iq3u4_silu(f) * acc_up[c][i];
                 }
+                if constexpr (lora) {
+                    f = fmaf(i < 2 ? b0 : b1, (i & 1) ? la_acc[c].y : la_acc[c].x, f);
+                }
                 dst[(int64_t) col * dst_stride + tile * 16 + g + 8 * (i >> 1)] = f;
             }
         }
@@ -3290,31 +3313,32 @@ static __global__ void __launch_bounds__(256) iq3u4_q4u_prefill_kernel(
 }
 
 static int ampere_iq3_prefill_planes() {
-    static const int p = [] {
-        const char * env = getenv("AMPERE_IQ3_PREFILL_BITS");
-        if (!env || env[0] == '\0') {
-            return 1; // initial testing default: W4A4 (568 TOPS m16n8k64.s4)
-        }
-        const int bits = atoi(env);
-        if (bits == 4) return 1;
-        if (bits == 8) return 2;
-        return 0; // legacy W8A8 s8 prefill
-    }();
-    return p;
+    const char * env = getenv("AMPERE_IQ3_PREFILL_BITS");
+    if (!env || env[0] == '\0') {
+        env = getenv("AMPERE_PREFILL_BITS");
+    }
+    if (!env || env[0] == '\0') {
+        return 1; // default: W4A4 (568 TOPS m16n8k64.s4)
+    }
+    const int bits = atoi(env);
+    if (bits == 4) return 1;
+    if (bits == 8) return 2;
+    return 0; // legacy W8A8 s8 prefill
 }
 
 static int ampere_iq3_prefill_min_n() {
-    static const int n = [] {
-        const char * env = getenv("AMPERE_IQ3_PREFILL_MIN_N");
-        return env && env[0] != '\0' ? atoi(env) : 64;
-    }();
-    return n;
+    const char * env = getenv("AMPERE_IQ3_PREFILL_MIN_N");
+    if (!env || env[0] == '\0') {
+        env = getenv("AMPERE_PREFILL_MIN_N");
+    }
+    return env && env[0] != '\0' ? atoi(env) : 64;
 }
 
 template <int P>
 static void iq3u4_quantize_u4_x(
         cudaStream_t stream,
         const ggml_tensor * x,
+        const float * lora_a,
         u4_act<P> * act,
         int nu,
         int ncg,
@@ -3323,10 +3347,10 @@ static void iq3u4_quantize_u4_x(
     const dim3 qgrid(nu, ngroups), qblock(32, 8);
     if (x->type == GGML_TYPE_F32) {
         iq3u4_quantize_u4_kernel<float, P><<<qgrid, qblock, 0, stream>>>(
-            (const float *) x->data, (int64_t) (x->nb[1] / sizeof(float)), act, nu, ncg, ncol);
+            (const float *) x->data, (int64_t) (x->nb[1] / sizeof(float)), lora_a, act, nu, ncg, ncol);
     } else {
         iq3u4_quantize_u4_kernel<__nv_bfloat16, P><<<qgrid, qblock, 0, stream>>>(
-            (const __nv_bfloat16 *) x->data, (int64_t) (x->nb[1] / sizeof(__nv_bfloat16)), act, nu, ncg, ncol);
+            (const __nv_bfloat16 *) x->data, (int64_t) (x->nb[1] / sizeof(__nv_bfloat16)), lora_a, act, nu, ncg, ncol);
     }
 }
 
@@ -3372,12 +3396,12 @@ static void iq3u4_run_prefill_s4(ggml_backend_cuda_context & ctx, const ggml_cud
         ggml_cuda_pool_alloc<u4_act<P>> act(ctx.pool(), cnt);
         ggml_cuda_pool_alloc<char> tmp0(ctx.pool(), bytes);
         ggml_cuda_pool_alloc<char> tmp1(ctx.pool(), bytes);
-        iq3u4_quantize_u4_x<P>(stream, plan.x, act.get(), plan.nu, plan.ncg, plan.ngroups, plan.ncol);
+        iq3u4_quantize_u4_x<P>(stream, plan.x, nullptr, act.get(), plan.nu, plan.ncg, plan.ngroups, plan.ncol);
         dispatch_unpack_to_q4u(mats.mode[0], mats.w[0], tmp0.get(), tiles, plan.nu, stream);
         dispatch_unpack_to_q4u(mats.mode[1], mats.w[1], tmp1.get(), tiles, plan.nu, stream);
         const dim3 pgrid(plan.nsets, (tiles + 7) / 8);
-        iq3u4_q4u_prefill_kernel<P, true><<<pgrid, 256, 0, stream>>>(
-            tmp0.get(), tmp1.get(), act.get(), mats.dst[0], tiles, plan.nu, plan.ncol, mats.dst_stride[0]);
+        iq3u4_q4u_prefill_kernel<P, true, false><<<pgrid, 256, 0, stream>>>(
+            tmp0.get(), tmp1.get(), act.get(), mats.dst[0], nullptr, 0.0f, tiles, plan.nu, plan.ncol, mats.dst_stride[0]);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -3385,14 +3409,19 @@ static void iq3u4_run_prefill_s4(ggml_backend_cuda_context & ctx, const ggml_cud
     if (any_s4) {
         ggml_cuda_pool_alloc<u4_act<P>> act(ctx.pool(), cnt);
         ggml_cuda_pool_alloc<char> tmp(ctx.pool(), max_bytes);
-        iq3u4_quantize_u4_x<P>(stream, plan.x, act.get(), plan.nu, plan.ncg, plan.ngroups, plan.ncol);
+        iq3u4_quantize_u4_x<P>(stream, plan.x, plan.lora_a, act.get(), plan.nu, plan.ncg, plan.ngroups, plan.ncol);
         for (int k = 0; k < mats.n; ++k) {
             if (mats.mode[k] == 10) continue;
             const int tiles = mats.tiles[k];
             dispatch_unpack_to_q4u(mats.mode[k], mats.w[k], tmp.get(), tiles, plan.nu, stream);
             const dim3 pgrid(plan.nsets, (tiles + 7) / 8);
-            iq3u4_q4u_prefill_kernel<P, false><<<pgrid, 256, 0, stream>>>(
-                tmp.get(), nullptr, act.get(), mats.dst[k], tiles, plan.nu, plan.ncol, mats.dst_stride[k]);
+            if (plan.lora_a) {
+                iq3u4_q4u_prefill_kernel<P, false, true><<<pgrid, 256, 0, stream>>>(
+                    tmp.get(), nullptr, act.get(), mats.dst[k], plan.lora_b, plan.lora_scale, tiles, plan.nu, plan.ncol, mats.dst_stride[k]);
+            } else {
+                iq3u4_q4u_prefill_kernel<P, false, false><<<pgrid, 256, 0, stream>>>(
+                    tmp.get(), nullptr, act.get(), mats.dst[k], nullptr, 0.0f, tiles, plan.nu, plan.ncol, mats.dst_stride[k]);
+            }
         }
     }
 
@@ -3751,7 +3780,16 @@ static void iq3u4_run_plan(ggml_backend_cuda_context & ctx, const ggml_cuda_iq3u
     if (plan.ncol <= 0 || plan.nu <= 0) {
         return;
     }
-    if (!plan.lora_a && plan.ncol >= ampere_iq3_prefill_min_n()) {
+    bool lora_has_s8 = false;
+    if (plan.lora_a) {
+        for (int k = 0; k < plan.mats.n; ++k) {
+            if (plan.mats.mode[k] == 10) {
+                lora_has_s8 = true;
+                break;
+            }
+        }
+    }
+    if ((!plan.lora_a || (!plan.swiglu && !lora_has_s8)) && plan.ncol >= ampere_iq3_prefill_min_n()) {
         const int p = ampere_iq3_prefill_planes();
         if (p == 1 && (!plan.swiglu || (plan.mats.mode[0] != 10 && plan.mats.mode[1] != 10))) {
             iq3u4_run_prefill_s4<1>(ctx, plan);
