@@ -32,12 +32,13 @@
 
 ---
 
-## Ampere Turbo v2 (Branch: `v2`)
+## Ampere Turbo v2
 
-Ampere Turbo v2 replaces the Python proxy (`serve/server.py`) with a single Rust binary (`ampere-turbo.exe`) linked in-process to `llama.cpp` via `ampere-bridge.dll` (zero HTTP proxy hop):
+Ampere Turbo v2 is promoted as the default engine on `main` (v1 is archived at tag `v1.0`). It replaces the legacy Python proxy (`serve/server.py`) with a single Rust binary (`ampere-turbo.exe`) linked in-process to `llama.cpp` via `ampere-bridge.dll` (zero HTTP proxy hop):
 
-- **Modular `sm_86` kernels (`kernels/sm86/`):** Standalone `iq3u4.{cu,cuh}`, `ampere-sparse-attn.{cu,cuh}`, and `t2.{cu,cuh}` compiled via `-DAMPERE_KERNELS_DIR`, audited by `tools/audit-ptxas.ps1 -Strict` (**379/379 kernels, 0 B STACK/LOCAL spill**).
+- **Modular `sm_86` kernels (`kernels/sm86/`):** Standalone `iq3u4.{cu,cuh}`, `ampere-sparse-attn.{cu,cuh}`, and `t2.{cu,cuh}` compiled via `-DAMPERE_KERNELS_DIR`, audited by `tools/audit-ptxas.ps1 -Strict` (**381/381 kernels, 0 B STACK/LOCAL spill**).
 - **In-process FFI (`crates/ampere-ffi` + `ampere-bridge.dll`):** Preserves DFlash-2 32-node adaptive tree, Jinja chat templates, tool calls, grammar, LoRA, and `mtmd` image/video while keeping `--backend proc` subprocess fallback available (`--backend auto|inproc|proc`).
+- **Fused Rank-1 LoRA `W4A8` prefill:** Fuses rank-1 `lora_a`/`lora_b` directly into `ampere_prefill_mul_mat`, `smallops_attn_combine_u4`, and `iq3u4_q4u_prefill_kernel`, eliminating the fallback penalty on LoRA-adapted models.
 - **Lazy `mmproj` vision loading:** Defers `mmproj` until the first multimodal request (or `POST /api/mmproj/load`), saving **~3.9 GiB VRAM** on text-only runs and reclaiming **~3.5 GiB** on `POST /api/mmproj/unload`.
 - **Glimmer `EOM Guard`:** Guards `to=self` / `to=commentary` messages against premature `<|eot|>` termination (rewriting to `<|eom|>` up to 6 times per request).
 - **First-class profiles & CLI:** `build-v2.bat` (build + strict spill audit + Rust release), `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, and `ampere-turbo bench`.
@@ -50,8 +51,8 @@ Ampere Turbo v2 replaces the Python proxy (`serve/server.py`) with a single Rust
 
 - **Fastest of both worlds (Hybrid Decode + Prefill):** Keeps `glimmer-turbo`'s low-latency decode path (`ncol <= 32`) untouched—`Q4_U` / `Q4_US` INT4 Tensor Core kernels (`mma.sync.aligned.m16n8k64`), L2 weight prefetch, DFlash-2 32-node adaptive draft tree, and `smallops` fusion—while routing prompt prefill (`ncol >= 64`) through an `Amperite`-ported shared-memory tiled W4A4/W4A8 GEMM (`ampere_prefill_mul_mat`).
 - **Dramatic long-context prefill speedup:** Up to **2,917.4 t/s 16K prefill** (`5.75 s` TTFT) and **1,308.9 t/s 240K prefill** (`184.2 s` TTFT) on `INT4-Q4_K (W4A4)` — and **2,062.4–2,063.8 t/s** on **exact dense `W4A8`** (`AMPERE_SPARSE_PREFILL=0`) via 2-stage `cp.async`, `smallops` prefill activation fusion, and `W=8` exact mask-skipping FlashAttention — while preserving **5/5 NIAH** accuracy and **4/4 Vision OCR** (as fast as **1.99 s**).
-- **Built-in Basalt-style Web Dashboard & Proxy (`serve/`):** Pure Python standard-library server (no `pip install` required) with model switching, live Decode/Prefill sparklines, VRAM/GPU/CPU telemetry, OpenAI-compatible API proxy, full request/reasoning/tool-call inspector (`/api-monitor`), and built-in chat drawer.
-- **Clean patch-over-upstream architecture:** Ships as auditable layered patches applied cleanly over pinned `llama.cpp` commit `4d2408ea`.
+- **Built-in Rust Server & Basalt-style Web Dashboard (`ampere-turbo.exe`):** Single native binary embedding `serve/web/` assets (`rust-embed`) with in-process `ampere-bridge.dll` FFI, model switching, live Decode/Prefill sparklines, native NVML GPU/CPU telemetry, OpenAI/Anthropic-compatible API, full request/reasoning/tool-call inspector (`/api-monitor`), Win32 Job Object lifecycle management, and built-in chat drawer.
+- **Clean patch-over-upstream architecture:** Ships as 10 auditable layered patches applied cleanly over pinned `llama.cpp` commit `2fead039f`.
 
 ---
 
@@ -97,7 +98,7 @@ Single **RTX 3090 (24 GB)** at **245 W** power limit, Windows 11 x64, CUDA 13.2,
 
 ## Architecture & Patch Stack
 
-All engine modifications live in `patches/` and apply cleanly on top of pinned `llama.cpp` commit `4d2408eae12dd2c937c6ee5d3325f2fcbcd9b009` (see [`versions.env`](versions.env)):
+All engine modifications live in `patches/` and apply cleanly on top of pinned `llama.cpp` commit `2fead039fe2fd66454700420662ccb7132ef6f09` (see [`versions.env`](versions.env)):
 
 | Order | Patch | Role |
 | --- | --- | --- |
@@ -110,6 +111,7 @@ All engine modifications live in `patches/` and apply cleanly on top of pinned `
 | 7 | `patches/iq3-u4.patch` | 11-mode `GSQ-RCO-IQ3_XXS` engine v2+ (decode kernels, per-256 in-register INT8 scale folding, LDC-free FP32 reciprocal ALU, `Q80_U4`, `IQ4X_U4` shortlist, `smallops` fusion) plus 1-shot `IQ3_U4 -> Q4_U` (136 B/256) pool scratch unpack and unified 568 TOPS `m16n8k64.s4` prefill GEMM with fused SwiGLU (`AMPERE_IQ3_PREFILL_BITS=4\|8\|0`, default `4`) |
 | 8 | `patches/ampere-longctx.patch` | `NoPE + SWA` dynamic Block-KV cache reassembly (`AMPERE_BLOCK_KV=1`) and `O(1)` near-sparse global attention inside `smallops` (`AMPERE_SPARSE_DECODE=160`, `AMPERE_SPARSE_PREFILL=0`) |
 | 9 | `patches/ampere-prefill-v2.patch` | 2-stage `cp.async.cg.L2::128B` `ampere_prefill_mul_mat` pipeline, `smallops` prefill activation fusion (`AMPERE_PREFILL_SO_FUSE=1`), spill-free `W=8` exact `-INFINITY` mask-skipping FlashAttention (`GLIMMER_ATTN_W8=1`), and wave-quantization chunking (`AMPERE_ATTN_WAVE_CHUNKS=1`) |
+| 10 | `patches/ampere-v2.patch` | Deduplicates extracted `kernels/sm86/` sources, adds `-DAMPERE_KERNELS_DIR` and `-DAMPERE_BRIDGE_DIR` CMake hooks, implements Lazy `mmproj` (`AMPERE_LAZY_MMPROJ`) and Glimmer `EOM Guard` (`AMPERE_GLIMMER_EOM_GUARD`), fuses Rank-1 LoRA into `W4A8` prefill (`u4`/`smallops`), and switches prefill env lookups to live `getenv()` |
 
 ---
 
@@ -117,7 +119,7 @@ All engine modifications live in `patches/` and apply cleanly on top of pinned `
 
 ### Requirements
 - **GPU:** NVIDIA Ampere `sm_86` with 24 GB VRAM (RTX 3090 / 3090 Ti / RTX A6000)
-- **OS & Toolchain:** Windows 10/11 x64 · NVIDIA CUDA Toolkit 13.x · Visual Studio 2022 (Desktop development with C++, CMake & Ninja) · Git · Python 3.10+ (standard library only, no third-party packages needed for the dashboard)
+- **OS & Toolchain:** Windows 10/11 x64 · NVIDIA CUDA Toolkit 13.x · Visual Studio 2022 (Desktop development with C++, CMake & Ninja) · Rust (`cargo` / `rustc`, 2021 edition) · Git · Python 3.10+ *(optional, legacy fallback only)*
 
 ### 1. Clone and Patch `llama.cpp`
 ```powershell
@@ -137,14 +139,15 @@ git apply ..\patches\t2-ternary-sm86.patch
 git apply ..\patches\iq3-u4.patch
 git apply ..\patches\ampere-longctx.patch
 git apply ..\patches\ampere-prefill-v2.patch
+git apply ..\patches\ampere-v2.patch
 cd ..
 ```
 
-### 2. Build `llama-server.exe`
+### 2. Build `llama-server.exe`, `ampere-bridge.dll`, and `ampere-turbo.exe`
 ```cmd
-build-ninja.bat
+build-v2.bat
 ```
-This configures CMake + Ninja for `CMAKE_CUDA_ARCHITECTURES=86` with MSVC `/Z7` embedded debug info and outputs `llama.cpp\build-z7\bin\llama-server.exe`.
+This configures CMake + Ninja for `CMAKE_CUDA_ARCHITECTURES=86` (`-DAMPERE_KERNELS_DIR` and `-DAMPERE_BRIDGE_DIR`), runs the strict `sm_86` register-spill audit (`tools\audit-ptxas.ps1 -Strict`), and compiles `target\release\ampere-turbo.exe`. (Run `build-ninja.bat` alone if you only want to rebuild the C++/CUDA targets.)
 
 ### 3. Download Models
 Place the GGUF model, DFlash-2 drafter, and optional vision projector (`mmproj`) in `models/` and `mmproj/` (or any directory configured in `ampere_config.json`):
@@ -165,7 +168,14 @@ Place the GGUF model, DFlash-2 drafter, and optional vision projector (`mmproj`)
 Copy the example config and adjust file paths if your models live outside `models/`:
 ```cmd
 copy ampere_config.example.json ampere_config.json
-run-dashboard.bat
+run-v2-lazy.bat
+```
+Or run CLI diagnostics, model listing, benchmarks, and server modes directly:
+```powershell
+.\target\release\ampere-turbo.exe doctor --config ampere_config.json
+.\target\release\ampere-turbo.exe models --config ampere_config.json
+.\target\release\ampere-turbo.exe bench --config ampere_config.json --model muse-glimmer-1.5-ampere-turbo-ud --prompt-tokens 2048 --gen-tokens 64 --runs 1 --backend inproc
+.\target\release\ampere-turbo.exe serve --config ampere_config.json --lazy --backend auto
 ```
 Open `http://127.0.0.1:8080` in your browser, or send an OpenAI-compatible request:
 ```powershell
@@ -175,22 +185,24 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 ---
 
-## Web Dashboard & Proxy
+## Web Dashboard & Server
 
-`serve/server.py` wraps `llama-server.exe` with a zero-dependency HTTP/SSE proxy and console UI inspired by Basalt:
+`ampere-turbo.exe` embeds the Basalt-style console UI (`serve/web/`) via `rust-embed` and serves OpenAI/Anthropic-compatible endpoints directly in-process via `ampere-bridge.dll` (with subprocess fallback via `--backend proc`):
 
 | Launch Script / Command | Mode |
 | --- | --- |
-| `run-dashboard.bat` | Starts dashboard (`127.0.0.1:8080`), auto-loads `default_model`, opens browser |
-| `run-dashboard-lazy.bat` | Starts dashboard only; load/switch models on demand from the top bar |
-| `run.bat` | Direct headless `llama-server.exe` launch without the Python dashboard |
-| `python serve\server.py --attach http://127.0.0.1:8081` | Attach dashboard UI to an already running `llama-server` |
+| `run-v2-lazy.bat` | Launches `ampere-turbo.exe serve --lazy --backend auto` (in-process FFI, on-demand model loading) |
+| `target\release\ampere-turbo.exe serve --config ampere_config.json --backend auto\|inproc\|proc` | Explicit backend selection (`auto` prefers in-process FFI and falls back to `llama-server.exe`) |
+| `target\release\ampere-turbo.exe doctor --config ampere_config.json` | Verifies NVML/GPU, `ampere-bridge.dll`, `kernels/sm86/`, FFmpeg, and GGUF metadata |
+| `target\release\ampere-turbo.exe bench --config ampere_config.json --model <id>` | Built-in prefill/decode benchmark runner |
+| `run-dashboard.bat` / `run-dashboard-lazy.bat` / `run.bat` | Legacy Python (`serve/server.py`) & direct `llama-server.exe` fallback launchers |
 
 **Key Dashboard Features:**
 - **Real-time Console:** Live Decode & Prefill `tok/s` sparklines, VRAM residency map, Slots / Stats / Hardware / Logs tabs, built-in Chat drawer, and cumulative token/session tracking.
+- **Lazy `mmproj` Control:** `GET /api/mmproj/status`, `POST /api/mmproj/load`, and `POST /api/mmproj/unload` alongside automatic loading on the first multimodal request.
 - **API Monitor (`/api-monitor`):** Inspect full prompts, `reasoning_content`, outputs, tool calls, TTFT, and KV cache hit rate with zero streaming overhead.
-- **Hardware Telemetry:** 1 Hz GPU utilization, temperature, power draw, VRAM, SM/memory clocks (`nvidia-smi`), and host CPU/RAM charts.
-- **Clean Windows Process Lifecycle:** Binds `llama-server.exe` to a Windows **Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** so closing the console window immediately terminates the engine and releases VRAM, with mirrored terminal logs and crash diagnostics in `ampere_dashboard.log`.
+- **Hardware Telemetry:** Native 1 Hz NVML GPU utilization, temperature, power draw, VRAM, SM/memory clocks (`nvidia-smi` fallback), and host CPU/RAM charts.
+- **Clean Windows Process Lifecycle:** Binds child processes (under `--backend proc`) to a Windows **Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** so closing the console window immediately terminates the engine and releases VRAM, with mirrored terminal logs and crash diagnostics in `ampere_dashboard.log`.
 
 ---
 
@@ -198,8 +210,10 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AMPERE_PREFILL_BITS` | `4` | Prefill activation precision: `4` (W4A4, fastest), `8` (W4A8, higher precision), `0` (stock 12-bit) |
+| `AMPERE_PREFILL_BITS` | `4` | Prefill activation precision: `4` (W4A4, fastest), `8` (W4A8, higher precision), `0` (stock 12-bit). Also cascades to `IQ3_XXS` when `AMPERE_IQ3_PREFILL_BITS` is unset |
 | `AMPERE_PREFILL_MIN_N` | `64` | Minimum token batch `ncol` to trigger tiled prefill GEMM (decode `<= 32` stays on `glimmer-turbo`) |
+| `AMPERE_LAZY_MMPROJ` | `1` *(config `lazy_mmproj`)* | Defer `mmproj` initialization until the first multimodal request or `POST /api/mmproj/load` |
+| `AMPERE_GLIMMER_EOM_GUARD` | `1` *(config `eom_guard`)* | Rewrite premature `<|eot|>` to `<|eom|>` inside `to=self`/`to=commentary` (up to `AMPERE_GLIMMER_EOM_GUARD_MAX=6` times per request) |
 | `LLAMA_ARG_BATCH` / `LLAMA_ARG_UBATCH` | `2048` / `1024` | Logical batch / physical micro-batch sizes |
 | `CTX` | `262144` | Context window length (`q8_0` KV cache) |
 | `SPEC_TREE_N` / `SPEC_TREE_GROW` | `32` / `0.01,0.25,0.5` | DFlash-2 adaptive speculative draft tree size and growth thresholds |
@@ -271,7 +285,7 @@ Two long-context optimizations inspired by `DS_SM86` are integrated for `NoPE + 
   <img src="assets/bench-iq3-longctx.png" alt="GSQ-RCO-IQ3_XXS 568 TOPS Prefill and Long-Context Acceleration" width="900">
 </p>
 
-Prefill (`ncol >= AMPERE_IQ3_PREFILL_MIN_N`, default `64`, non-LoRA) unpacks each compressed weight matrix (modes 0–9) **once** into temporary `ctx.pool()` scratch in `Q4_U` A-fragment format (`136 B` per 256 weights, `0 MiB` permanent weight VRAM) and executes a unified `mma.sync.aligned.m16n8k64.s4` GEMM (`iq3u4_q4u_prefill_kernel<P, swiglu>`, 4 kernel instantiations total, `STACK:0 LOCAL:0` across all 18 kernels) with fused `gate + up + SiLU` sharing `sh[8]`. Decode kernels and `MODE 10` (`Q8_0` `attn_k`/`attn_v`) stay on their exact lossless paths.
+Prefill (`ncol >= AMPERE_IQ3_PREFILL_MIN_N`, default `64`, including rank-1 LoRA single-matrix projections in v2) unpacks each compressed weight matrix (modes 0–9) **once** into temporary `ctx.pool()` scratch in `Q4_U` A-fragment format (`136 B` per 256 weights, `0 MiB` permanent weight VRAM) and executes a unified `mma.sync.aligned.m16n8k64.s4` GEMM (`iq3u4_q4u_prefill_kernel<P, swiglu, lora>`, `STACK:0 LOCAL:0`) with fused `gate + up + SiLU` sharing `sh[8]`. Decode kernels and `MODE 10` (`Q8_0` `attn_k`/`attn_v`) stay on their exact lossless paths.
 
 - `AMPERE_IQ3_PREFILL_BITS=4` (default): `W4A4` (`P=1`, 568 TOPS peak, fastest prefill)
 - `AMPERE_IQ3_PREFILL_BITS=8`: `W4A8` (`P=2`, 284 TOPS peak, tighter activation fidelity)
@@ -295,10 +309,20 @@ Measured on RTX 3090 (245 W, `ctx=245,760`, DFlash-2, `-ctk q8_0 -ctv q8_0`, `AM
 
 ```text
 ampere-turbo/
-├── llama.cpp/                   # Git submodule pinned to ggml-org/llama.cpp @ 4d2408ea
+├── llama.cpp/                   # Git submodule pinned to ggml-org/llama.cpp @ 2fead039f
 ├── .gitmodules                  # Submodule definition (ignore = dirty for local patches)
+├── Cargo.toml                   # Rust workspace manifest (5 crates)
+├── crates/
+│   ├── ampere-core/             # Config, GGUF header parser, logs, monitor, totals, media
+│   ├── ampere-ffi/              # C ABI loader + bridge/ampere_bridge.{h,cpp} (ampere-bridge.dll)
+│   ├── ampere-engine/           # EngineBackend trait, InProcessBackend, LlamaServerBackend, NVML
+│   ├── ampere-server/           # axum 0.7 router, embedded web UI, SSE, /api/mmproj/*
+│   └── ampere-cli/              # Single binary ampere-turbo.exe (serve, doctor, models, bench)
+├── kernels/sm86/                # Extracted standalone Ampere CUDA kernels (iq3u4, sparse-attn, t2)
+├── tools/
+│   └── audit-ptxas.ps1          # Strict cuobjdump register-spill audit gate (0 B spill)
 ├── assets/
-│   ├── bench-overview.png       # 5-configuration benchmark overview chart (245 W)
+│   ├── bench-overview.png       # v2 vs Basalt-Ampere benchmark overview chart (245 W)
 │   ├── bench-rankings.png       # Ranked decode & prefill bar charts (245 W)
 │   └── bench-iq3-longctx.png    # IQ3_XXS 568 TOPS prefill, sparse attn & Block-KV chart
 ├── patches/
@@ -309,17 +333,22 @@ ampere-turbo/
 │   ├── prism-explicit-post.patch # explicit-post Hadamard sign mode
 │   ├── t2-ternary-sm86.patch    # Optional GGML_TYPE_T2 ternary repack for sm_86
 │   ├── iq3-u4.patch             # IQ3_U4 v2 + 568 TOPS prefill & fused SwiGLU for GSQ-RCO-IQ3_XXS
-│   └── ampere-longctx.patch     # NoPE+SWA Block-KV reassembly & Q8_0 sparse attention
-│   └── ampere-prefill-v2.patch  # 2-stage cp.async, smallops prefill fusion & exact W=8 FA
+│   ├── ampere-longctx.patch     # NoPE+SWA Block-KV reassembly & Q8_0 sparse attention
+│   ├── ampere-prefill-v2.patch  # 2-stage cp.async, smallops prefill fusion & exact W=8 FA
+│   └── ampere-v2.patch          # sm86 kernel dedup, CMake hooks, lazy mmproj, EOM Guard, LoRA W4A8
 ├── serve/
-│   ├── server.py                # Zero-dependency dashboard & OpenAI proxy server
-│   └── web/                     # Basalt-inspired console UI, i18n, marked.js, Geist fonts
-├── ampere_config.example.json   # Portable dashboard configuration template
+│   ├── web/                     # Embedded Basalt-style console UI, i18n, marked.js, Geist fonts
+│   └── server.py                # Legacy Python dashboard & proxy fallback
+├── ampere_config.example.json   # Portable dashboard configuration template (ud, int4, iq3_xxs)
 ├── versions.env                 # Pinned llama.cpp commit & model metadata
-├── build-ninja.bat              # Windows CUDA sm_86 Ninja build script
-├── run.bat                      # Direct llama-server launcher
-├── run-dashboard.bat            # Dashboard + auto-load launcher
-├── run-dashboard-lazy.bat       # Dashboard lazy-load launcher
+├── build-v2.bat                 # Full v2 build (C++/CUDA + strict spill audit + Rust release)
+├── build-ninja.bat              # Windows CUDA sm_86 Ninja build script (llama-server + bridge)
+├── run-v2-lazy.bat              # Default v2 lazy-load launcher (ampere-turbo.exe --backend auto)
+├── run.bat                      # Legacy direct llama-server launcher
+├── run-dashboard.bat            # Legacy Python dashboard + auto-load launcher
+├── run-dashboard-lazy.bat       # Legacy Python dashboard lazy-load launcher
+├── AGENTS.md                    # Engineering handoff & architecture notes
+├── SUMMARY.md                   # Cumulative milestone & verification log
 ├── LICENSE                      # MIT License
 ├── LICENSE.llama.cpp            # Upstream llama.cpp MIT License
 ├── THIRD_PARTY_LICENSES.md      # Complete third-party attributions & licenses

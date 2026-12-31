@@ -405,3 +405,24 @@ In `ampere-turbo` v2 (`8ed01da`), `OpenUncensored-LoRA` (rank-1 adapters across 
 | `Basalt-Ampere (NVFP4)` | 7.46 | 101.1 | 1,811.0 / 112.0 | 1,752.7 / 149.4 | 1,634.2 / 138.5 | 1,460.2 / 133.8 | 1,102.5 / 98.6 | 4/4 (3.58) | 18.93 / 20.76 |
 
 - **Verification:** `30/30` Cold-Prefix NIAH PASS, `24/24` Vision OCR PASS, `18/18` strict JSON PASS, Lazy `mmproj` auto-load + unload verified across all 5 `v2` configs (reclaiming ~3.2–3.6 GiB before the context ladder). Note: `Basalt-Ampere` RAM RSS was not included because `WorkingSet64` on the `basalt.exe` parent wrapper (`0.2 GiB`) excludes its child worker process.
+
+
+---
+
+## Promote `v2` as Canonical `main` (Tag `v1.0`, Export `patches/ampere-v2.patch`)
+
+### Goal
+Finalize the `v2` promotion onto `main` after PR #1 (`15725aa`) by archiving v1 at tag `v1.0`, exporting the missing `llama.cpp` v2 diff as `patches/ampere-v2.patch` for reproducible clean builds, aligning configuration templates and documentation to `main = v2`, and removing the merged `v2` branch.
+
+### Changes
+- Created annotated archive tag `v1.0` at `a0fcedc86abb38b3918bdf720c243b59d0f237ff`, fast-forwarded local `main` to `origin/main` (`15725aa`), and deleted local `v2` branch (`9240c40`).
+- Exported `patches/ampere-v2.patch` (`305,170 B`, LF, UTF-8 no BOM, `14 files changed, 322 insertions(+), 5686 deletions(-)`):
+  - Deleted 6 duplicated extracted kernel files from `ggml/src/ggml-cuda/` (`iq3u4.{cu,cuh}`, `ampere-sparse-attn.{cu,cuh}`, `t2.{cu,cuh}` — now owned by `kernels/sm86/`).
+  - Captured v2 modifications across 8 files (`ggml/src/ggml-cuda/CMakeLists.txt`, `ggml-cuda.cu`, `smallops.cu`, `u4-kernels.cuh`, `u4.cu`, `tools/server/CMakeLists.txt`, `server-context.h`, `server-context.cpp`).
+- Updated `ampere_config.example.json` (added `"backend": "auto"`, `"lazy_mmproj": true`, `"eom_guard": true`, and the `iq3-xxs` preset).
+- Aligned `README.md`, `README_ko.md`, and `AGENTS.md` to `main = v2` (`2fead039f`, 10-patch stack, `build-v2.bat`, `run-v2-lazy.bat`, `381/381` kernels at `0 B` spill, `ampere-turbo.exe` dashboard/CLI with legacy `serve/server.py` fallback, and updated repository tree).
+
+### Verification
+- Clean detached worktree verification at `2fead039fe2fd66454700420662ccb7132ef6f09`: all 10 patches applied sequentially with exit `0`; `EXTRACTED_KERNELS_IN_WT=0`; LF-normalized SHA256 check across `77` non-build modified/untracked files reported `MISMATCH=0`.
+- Local `llama.cpp` working tree and `build-z7` left untouched; `ampere_config.json` and `run-dashboard-tailscale.bat` excluded.
+- `cargo test --workspace`, JSON validation, README image-link audit, and remote push (`main`, `v1.0`, delete `origin/v2`) verified immediately before closing.

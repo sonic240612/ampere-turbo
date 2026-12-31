@@ -3,7 +3,7 @@
 ## Goal
 `ampere-turbo` v2 is a Rust + `llama.cpp` inference server and `sm_86` CUDA kernel platform targeting single-GPU 24 GB NVIDIA Ampere (RTX 3090 / 3090 Ti / A6000) for **Muse-Glimmer-1.5-30B** and **Qwen4-35B-A3B** (plus general `llama.cpp` GGUF models).
 
-## Renewal Roadmap (Branch: `v2`)
+## Renewal Roadmap (Branch: `main`, v1 archived at tag `v1.0`)
 - **Phase 1 (Complete):** 4-crate Rust Cargo workspace (`ampere-turbo.exe`) replacing `serve/server.py` with 100% API/SSE/Web UI parity, embedded `serve/web` assets (`rust-embed`), native NVML telemetry (`nvml-wrapper` + `nvidia-smi` fallback), Win32 Job Object lifecycle management, GGUF v2/v3 header inspection, and `EngineBackend` trait abstraction.
 - **Phase 2 (Complete):**
   - Extracted 6 standalone Ampere CUDA kernel files (`iq3u4.{cu,cuh}`, `ampere-sparse-attn.{cu,cuh}`, `t2.{cu,cuh}`) into `kernels/sm86/` hooked via `-DAMPERE_KERNELS_DIR` in `ggml-cuda/CMakeLists.txt`.
@@ -30,7 +30,8 @@
 - `build-ninja.bat` — CMake/Ninja build for `llama-server.exe`, `ggml-cuda.dll` (`AMPERE_KERNELS_DIR`), and `ampere-bridge.dll` (`AMPERE_BRIDGE_DIR`)
 - `build-v2.bat` — Full v2 pipeline: `build-ninja.bat` -> `tools/audit-ptxas.ps1 -Strict` -> `cargo build --release -p ampere-cli`
 - `run-v2-lazy.bat` — Launches `ampere-turbo.exe serve --lazy --backend auto`
-- `llama.cpp/` — Pinned upstream submodule (`2fead039fe2fd66454700420662ccb7132ef6f09`) with 9-patch stack + minimal v2 hooks (`AMPERE_KERNELS_DIR`, `AMPERE_BRIDGE_DIR`, lazy `mmproj`, Glimmer `EOM Guard`)
+- `patches/ampere-v2.patch` — 10th layer patch capturing v2 CMake hooks (`AMPERE_KERNELS_DIR`, `AMPERE_BRIDGE_DIR`), deduplication of extracted `kernels/sm86/` sources, Lazy `mmproj`, Glimmer `EOM Guard`, and Rank-1 LoRA `W4A8` prefill fusion
+- `llama.cpp/` — Pinned upstream submodule (`2fead039fe2fd66454700420662ccb7132ef6f09`) with the 10-patch stack (`glimmer-turbo.patch` through `ampere-v2.patch`)
 
 ## Tech Stack
 - Rust `1.98.0` (`edition = 2021`, `lto = "thin"`, `strip = "symbols"`)
@@ -52,8 +53,9 @@
 - Retain `--backend proc` subprocess fallback alongside default `--backend inproc` (via `--backend auto`) to preserve crash isolation when desired.
 
 ## Current Status & Remaining Work
-- Phase 1, Phase 2, and Phase 3 are complete and verified on RTX 3090 (`v2` branch, local commit only; `main` untouched).
-- `build-v2.bat`: exit 0 (`379/379` `sm_86` kernels at `0 B` STACK/LOCAL spill).
+- Phase 1, Phase 2, Phase 3, Rank-1 LoRA `W4A8` prefill fusion, and the full 256K 6-config benchmark suite (`v2` vs. `Basalt-Ampere v0.12.0`) are complete and promoted to `main` (v1 archived at tag `v1.0`, remote/local `v2` branch removed after PR #1 merge).
+- `patches/ampere-v2.patch` (`305,170 B`, 14 files: 6 extracted kernel deletions + 8 modified files) verified cleanly over `2fead039fe2fd66454700420662ccb7132ef6f09` + 9 base patches (`FILES_COMPARED=77`, `MISMATCH=0`).
+- `build-v2.bat`: exit 0 (`381/381` `sm_86` kernels at `0 B` STACK/LOCAL spill; targeted `ampere_prefill_mul_mat|iq3u4_q4u_prefill_kernel` `18/18` at `0 B` spill).
 - `cargo test --workspace`: 9/9 PASS (including real `ampere-bridge.dll` ABI v2 load test and real GGUF header parse).
-- Live E2E (`inproc`, 0 `llama-server.exe` processes): verified non-streaming/streaming chat, `eom_guard`, lazy `mmproj` (`3,940 MiB` startup VRAM saved, `3,500 MiB` reclaimed on unload), and `ampere-turbo bench` (`PP 2,718 tok @ 1,642.4 t/s`, `TG 64 tok @ 233.9 t/s`).
-- Optional future work: benchmark a local `Qwen4-35B-A3B` GGUF once placed in `C:\LLM\llama.cpp\models\`, add end-to-end multimodal image/video trigger test for auto-loading deferred `mmproj`, and quiet tensor-loading logs in `ampere-turbo bench` (`--quiet` flag).
+- Full 256K benchmark (`245 W`, `cache_n=0`): `30/30` Cold-Prefix NIAH PASS, `24/24` Vision OCR PASS, `18/18` strict JSON PASS, Lazy `mmproj` auto-load + unload verified across all 5 `v2` configs (reclaiming ~3.2–3.6 GiB).
+- Optional future work: benchmark a local `Qwen4-35B-A3B` GGUF once placed in `C:\LLM\llama.cpp\models\`, add end-to-end multimodal video trigger test for auto-loading deferred `mmproj`, and quiet tensor-loading logs in `ampere-turbo bench` (`--quiet` flag).
