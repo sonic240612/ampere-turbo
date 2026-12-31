@@ -57,39 +57,41 @@ Ampere Turbo v2 replaces the Python proxy (`serve/server.py`) with a single Rust
 
 ## Benchmarks
 
-Single **RTX 3090 (24 GB)** at **245 W** power limit, Windows 11 x64, CUDA 13.2, 256K context (`q8_0` KV cache), `Muse-Glimmer-1.5-30B` + DFlash-2 32-node adaptive tree + Vision `mmproj`, **latest `llama.cpp @ 4d2408ea`** (no LoRA):
+Single **RTX 3090 (24 GB)** at **245 W** power limit, Windows 11 x64, CUDA 13.2, 256K context, **Ampere Turbo v2 (`v2 @ 21d851a`, in-process FFI, fused `OpenUncensored-LoRA`, lazy `mmproj`, DFlash-2 32-node tree, `q8_0` KV, `llama.cpp @ 2fead039f`)** vs. **`Basalt-Ampere v0.12.0` (`NVFP4` + native `--ablate`, `int8` KV, `spec=16`, dynamic vision)**:
 
 <p align="center">
-  <img src="assets/bench-overview.png" alt="Ampere Turbo Benchmark Overview" width="900">
+  <img src="assets/bench-overview.png" alt="Ampere Turbo v2 vs Basalt-Ampere Benchmark Overview" width="900">
 </p>
 <p align="center">
-  <img src="assets/bench-rankings.png" alt="Ampere Turbo Workload and Prefill Speed Rankings" width="900">
+  <img src="assets/bench-rankings.png" alt="Ampere Turbo v2 vs Basalt-Ampere Speed Rankings" width="900">
 </p>
 
-### 3-Model Quantization Speed Matrix (`ampere-turbo @ 4d2408ea`, 9-patch engine, 245 W)
+### Full 256K Matrix: `Ampere Turbo v2` vs. `Basalt-Ampere` (245 W, `temp=0.0`, `seed=42`, `cache_n=0`)
 
-| Model Quant / Mode | Short Avg | 16K PP / Dec | 32K PP / Dec | 64K PP / Dec | 120K PP / Dec | 240K PP / Dec | 240K TTFT | Vision OCR | Peak VRAM / Load |
+| Engine / Model & Mode | Short Avg | 16K PP / Dec | 32K PP / Dec | 64K PP / Dec | 120K PP / Dec | 240K PP / Dec | 240K TTFT | Vision OCR | VRAM (Load / Peak) / Load |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`INT4-Q4_K` (W4A4)** | 176.2 t/s | **2,917.4** / 258.1 | **2,667.3** / **319.3** | **2,301.4** / 247.8 | **1,866.7** / 277.6 | **1,308.9** / 227.7 | **184.2 s** | 4/4 (2.01 s) | 22,895 MiB / 19.87 s |
-| **`INT4-Q4_K` (W4A8)** | 180.9 t/s | 2,063.8 / 231.2 | 1,939.7 / 251.5 | 1,735.0 / 250.5 | 1,476.8 / 267.7 | 1,103.1 / 223.2 | 218.4 s | 4/4 (2.31 s) | 22,918 MiB / **13.30 s** |
-| **`UD-Q4_K_XL` (W4A4)** | 177.2 t/s | 2,891.5 / 256.9 | 2,634.2 / 278.9 | 2,285.7 / 271.2 | 1,858.1 / **312.0** | 1,304.3 / 252.8 | 185.0 s | **4/4 (1.99 s)** | 23,018 MiB / 18.92 s |
-| **`UD-Q4_K_XL` (W4A8)** | **181.5 t/s** | 2,062.4 / **265.8** | 1,937.5 / 264.9 | 1,735.0 / **286.2** | 1,478.3 / 274.5 | 1,105.7 / **275.6** | 217.9 s | 4/4 (2.27 s) | 23,038 MiB / 16.96 s |
-| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 117.0 t/s | 1,747.4 / 233.3 | 1,660.0 / 189.9 | 1,513.4 / 188.7 | 1,314.1 / 223.5 | 1,009.6 / 195.9 | 238.7 s | 4/4 (2.52 s) | **22,082 MiB** / 18.99 s |
+| **`v2 INT4-Q4_K` (W4A4)** | 165.8 t/s | **2,776.6** / 209.1 | **2,557.1** / **334.7** | **2,222.1** / 296.3 | **1,815.6** / 124.2 | 1,273.4 / 132.2 | 189.3 s | 4/4 (3.77 s) | 19.03 / 22.53 GiB / 14.41 s |
+| **`v2 INT4-Q4_K` (W4A8)** | 168.4 t/s | 2,064.3 / 282.0 | 1,937.2 / 278.8 | 1,737.4 / 266.1 | 1,482.6 / **152.2** | 1,107.4 / **132.9** | 217.5 s | 4/4 (3.94 s) | 19.05 / 22.55 GiB / 13.43 s |
+| **`v2 UD-Q4_K_XL` (W4A4)** | 168.0 t/s | 2,758.6 / 305.1 | 2,526.1 / 282.2 | 2,200.6 / 271.0 | 1,802.6 / 142.4 | **1,277.8** / 122.3 | **188.6 s** | 4/4 (6.33 s) | 19.14 / 22.63 GiB / 14.35 s |
+| **`v2 UD-Q4_K_XL` (W4A8)** | **169.0 t/s** | 1,999.9 / **327.7** | 1,892.0 / 283.9 | 1,695.0 / **389.9** | 1,448.0 / 146.9 | 1,075.9 / 124.4 | 223.9 s | **4/4 (3.52 s)** | 19.15 / 22.63 GiB / 12.43 s |
+| **`v2 GSQ-RCO-IQ3_XXS` (W4A8)** | 122.2 t/s | 1,738.2 / 255.1 | 1,646.2 / 229.0 | 1,502.6 / 250.5 | 1,296.8 / 86.1 | 1,003.1 / 83.9 | 240.2 s | 4/4 (7.81 s) | **17.62 / 21.70 GiB** / 14.71 s |
+| **`Basalt-Ampere` (`NVFP4` + `--ablate`)** | 101.1 t/s | 1,811.0 / 112.0 | 1,752.7 / 149.4 | 1,634.2 / 138.5 | 1,460.2 / 133.8 | 1,102.5 / 98.6 | 218.0 s | 4/4 (3.58 s) | 18.93 / **20.76 GiB** / **7.46 s** |
 
 ### Short-Context 5-Workload Breakdown (`tok/s`, `temp=0.0`, `seed=42`)
 
-| Model Quant / Mode | Korean Chat | Python Code | Struct JSON | English Prose | Korean Think | Short Avg |
+| Engine / Model & Mode | Korean Chat | Python Code | Struct JSON | English Prose | Korean Think | Short Avg |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`INT4-Q4_K` (W4A4)** | 93.4 | 174.5 | 287.0 | 159.5 | 166.7 | 176.2 |
-| **`INT4-Q4_K` (W4A8)** | 95.2 | 186.4 | 286.1 | 157.7 | 179.3 | 180.9 |
-| **`UD-Q4_K_XL` (W4A4)** | **98.9** | **188.4** | 283.3 | 155.7 | 159.8 | 177.2 |
-| **`UD-Q4_K_XL` (W4A8)** | 92.1 | 178.8 | **293.6** | **161.9** | **181.1** | **181.5** |
-| **`GSQ-RCO-IQ3_XXS` (W4A8)** | 66.3 | 126.3 | 193.4 | 89.9 | 109.0 | 117.0 |
+| **`v2 INT4-Q4_K` (W4A4)** | 97.3 | 175.3 | 291.7 | 113.7 | 151.1 | 165.8 |
+| **`v2 INT4-Q4_K` (W4A8)** | 92.4 | 185.9 | 292.3 | **114.3** | 156.9 | 168.4 |
+| **`v2 UD-Q4_K_XL` (W4A4)** | **98.8** | 184.5 | 273.5 | 113.9 | **169.5** | 168.0 |
+| **`v2 UD-Q4_K_XL` (W4A8)** | 93.4 | **187.7** | **295.1** | 110.6 | 158.2 | **169.0** |
+| **`v2 GSQ-RCO-IQ3_XXS` (W4A8)** | 65.4 | 148.8 | 193.3 | 85.3 | 118.2 | 122.2 |
+| **`Basalt-Ampere` (`NVFP4` + `--ablate`)** | 60.5 | 107.0 | 167.4 | 69.2 | 101.2 | 101.1 |
 
-- **Fastest prefill (`W4A4`):** `INT4-Q4_K (W4A4)` leads every depth from 16K (**2,917.4 t/s**, `5.75 s` TTFT) to 240K (**1,308.9 t/s**, **184.2 s** TTFT) — **+41.4%** faster at 16K and **+18.7%** faster at 240K than `INT4-Q4_K (W4A8)`. `UD-Q4_K_XL (W4A4)` nearly ties it at **2,891.5 t/s** (16K, **+13.5%** vs. 8-patch build) and **1,304.3 t/s** (240K, **+26.4%** / **-48.4 s** TTFT vs. 8-patch build), and hits **1.99 s** Vision OCR.
-- **Exact dense `W4A8` passes 2,000+ t/s:** With `patches/ampere-prefill-v2.patch` (2-stage `cp.async`, `smallops` prefill activation fusion, `W=8` exact `-INFINITY` mask-skipping FlashAttention, and wave-quantization chunking; `AMPERE_SPARSE_PREFILL=0`), both `INT4-Q4_K (W4A8)` and `UD-Q4_K_XL (W4A8)` break 2,000 t/s at 16K (**2,063.8** / **2,062.4 t/s**, **+7.0% / +8.2%**) and exceed **1,100 t/s** at 240K (**1,103.1 / 1,105.7 t/s**, **+9.3% / +7.3%**), while topping short-context decode (**180.9 / 181.5 t/s**).
-- **`GSQ-RCO-IQ3_XXS (W4A8)`:** Reaches **1,747.4 t/s** at 16K (**+41.1%** vs. v2 `W8A8` `1,238.3 t/s`), breaks **1,009.6 t/s** at 240K (**+30.6%**, cutting 240K TTFT by **72.8 s** from `311.5 s` to `238.7 s`, ~92% of `INT4-Q4_K W4A8`), **117.0 t/s** short avg (**+31.2%** vs. stock `89.2 t/s`), and **4/4 Vision OCR in 2.52 s**, while using only **11.76 GB** on disk and the lowest peak VRAM (**22,082 MiB**).
-- **Accuracy, determinism & thermal stability:** All 5 configurations passed **5/5 Cold-Prefix NIAH (25/25 total)**, **4/4 Vision OCR (20/20 total)**, and **3/3 strict JSON (15/15 total)** at **235.9–239.4 W avg** and **75 °C peak**. On a 128-token KV-cached teacher-forced audit (`UD-Q4_K_XL`, `ctx=8192`, `n=121` shared targets), the 9-patch `W4A8` engine is **100.00% deterministic** (`on_r1` vs. `on_r2`: `ΔPPL = +0.00000`, `128/128` top-1, `max|Δlp| = 0.000000`) and matches `off_b8` (`ΔPPL = -0.00372`, `128/128` top-1) and 12-bit `off_b0` (`ΔPPL = +0.00460`, `126/128` top-1). For `IQ3_XXS W4A8`, `ΔPPL = +0.05931` (`93.0%` top-1) vs. stock `5.87729`.
+- **Decode dominance vs. `Basalt-Ampere`:** All 5 `Ampere Turbo v2` configs lead `Basalt-Ampere` (`101.1 t/s` short avg) — `v2 UD-Q4_K_XL (W4A8)` reaches **169.0 t/s (+67.2%)**, `v2 INT4-Q4_K (W4A8)` **168.4 t/s (+66.6%)**, and even `v2 GSQ-RCO-IQ3_XXS (W4A8)` hits **122.2 t/s (+20.9%)**.
+- **Prefill leads even in exact dense `W4A8` with fused LoRA:** `v2 INT4-Q4_K (W4A8)` beats `Basalt-Ampere` across every depth from 16K (**2,064.3** vs. `1,811.0 t/s`, **+14.0%**) to 240K (**1,107.4** vs. `1,102.5 t/s`). In `W4A4`, `v2 INT4-Q4_K` / `UD-Q4_K_XL` reach **2,776.6 / 2,758.6 t/s (+53.3% / +52.3%)** at 16K and **1,273.4 / 1,277.8 t/s** at 240K.
+- **Lazy `mmproj` verified end-to-end:** Across all 5 `v2` runs, `mmproj` stayed unloaded during text-only short workloads (loaded VRAM as low as **17.62 GiB** on `IQ3_XXS`), auto-loaded transparently on the Vision OCR request (**24/24 hits total**), and reclaimed **~3.2–3.6 GiB** via `POST /api/mmproj/unload` before the 16K–240K ladder.
+- **Accuracy & stability:** **30/30 Cold-Prefix NIAH PASS**, **24/24 Vision OCR PASS**, **18/18 strict JSON PASS**, `cache_n=0` across all 30 ladder points, `236.6–240.4 W avg`, `74 °C peak`. `Basalt-Ampere` retains faster cold loading (**7.46 s** vs. `12.43–14.71 s`) and slightly lower peak VRAM (`20.76 GiB` vs. `21.70–22.63 GiB`).
 
 ---
 

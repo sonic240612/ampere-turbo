@@ -385,3 +385,23 @@ In `ampere-turbo` v2 (`8ed01da`), `OpenUncensored-LoRA` (rank-1 adapters across 
 - **LoRA Zero-Overhead Check (back-to-back A/B, same transient load):** `UD` LoRA ON `1,725.3 t/s` vs. no-LoRA `1,636.2 t/s`; `IQ3` LoRA ON `1,682.4 t/s` vs. no-LoRA `1,580.5 t/s` (fallback overhead completely eliminated).
 - **Greedy Output Parity (`UD-Q4_K_XL`, `inproc`, `temp=0`, LoRA ON):** Coherent, exact English response with zero artifacts or NaNs.
 - **Optional `W4A4` Reference (measured at `0%` GPU idle):** `UD W4A4 ub=1024` **`2,366.7 t/s`** | `UD W4A4 ub=2048` **`2,551.9 t/s`** | `IQ3 W4A4 ub=2048` **`2,290.6 t/s`**.
+
+
+---
+
+## Full 256K Suite: `Ampere Turbo v2` (`21d851a`) vs. `Basalt-Ampere v0.12.0`
+
+- **Conditions:** Single RTX 3090 (24 GB, `sm_86`, 245 W PL, CUDA 13.2, Windows 11 x64), 256K context, `temp=0.0`, `seed=42`, `cache_n=0`, 5 short workloads + 4-target Vision OCR + 5-point cold NIAH ladder (16K–240K).
+- **Results JSON:** `C:\LLM\benchmark-results\benchmark_v2_vs_basalt\results\*.json`.
+- **Charts regenerated:** `assets/bench-overview.png` (`858,107 B`), `assets/bench-rankings.png` (`442,583 B`).
+
+| Engine / Model | Load (s) | Short Avg (t/s) | 16K PP / Dec | 32K PP / Dec | 64K PP / Dec | 120K PP / Dec | 240K PP / Dec | OCR (s) | VRAM Load / Peak (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v2 INT4-Q4_K (W4A4)` | 14.41 | 165.8 | 2,776.6 / 209.1 | 2,557.1 / 334.7 | 2,222.1 / 296.3 | 1,815.6 / 124.2 | 1,273.4 / 132.2 | 4/4 (3.77) | 19.03 / 22.53 |
+| `v2 INT4-Q4_K (W4A8)` | 13.43 | 168.4 | 2,064.3 / 282.0 | 1,937.2 / 278.8 | 1,737.4 / 266.1 | 1,482.6 / 152.2 | 1,107.4 / 132.9 | 4/4 (3.94) | 19.05 / 22.55 |
+| `v2 UD-Q4_K_XL (W4A4)` | 14.35 | 168.0 | 2,758.6 / 305.1 | 2,526.1 / 282.2 | 2,200.6 / 271.0 | 1,802.6 / 142.4 | 1,277.8 / 122.3 | 4/4 (6.33) | 19.14 / 22.63 |
+| `v2 UD-Q4_K_XL (W4A8)` | 12.43 | 169.0 | 1,999.9 / 327.7 | 1,892.0 / 283.9 | 1,695.0 / 389.9 | 1,448.0 / 146.9 | 1,075.9 / 124.4 | 4/4 (3.52) | 19.15 / 22.63 |
+| `v2 GSQ-RCO-IQ3_XXS (W4A8)` | 14.71 | 122.2 | 1,738.2 / 255.1 | 1,646.2 / 229.0 | 1,502.6 / 250.5 | 1,296.8 / 86.1 | 1,003.1 / 83.9 | 4/4 (7.81) | 17.62 / 21.70 |
+| `Basalt-Ampere (NVFP4)` | 7.46 | 101.1 | 1,811.0 / 112.0 | 1,752.7 / 149.4 | 1,634.2 / 138.5 | 1,460.2 / 133.8 | 1,102.5 / 98.6 | 4/4 (3.58) | 18.93 / 20.76 |
+
+- **Verification:** `30/30` Cold-Prefix NIAH PASS, `24/24` Vision OCR PASS, `18/18` strict JSON PASS, Lazy `mmproj` auto-load + unload verified across all 5 `v2` configs (reclaiming ~3.2–3.6 GiB before the context ladder). Note: `Basalt-Ampere` RAM RSS was not included because `WorkingSet64` on the `basalt.exe` parent wrapper (`0.2 GiB`) excludes its child worker process.
