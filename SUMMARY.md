@@ -170,6 +170,43 @@ Accelerate `GSQ-RCO-IQ3_XXS` prefill above `2,000 t/s` at 16K on RTX 3090 (245 W
 
 ---
 
+## Option A Lossless Speedup Pass (`W4A8` Prefill, `P=2` Verify, Cold Boot Repack)
+
+### Goal
+Close the gap toward `DS_SM86` on RTX 3090 (245 W, `sm_86`) without dropping GGUF compatibility, Rank-1 LoRA fusion, DFlash-2, `thinking_guard`, `EOM Guard`, or `0 B` register spills.
+
+### Experiments & Adopted Changes
+1. **`cuBLAS` / `cuBLASLt` INT8 Prefill (`u4-cublas-i8.cuh`) — Evaluated & Reverted:**
+   - Standalone burst microbenchmark on exact Muse-Glimmer-1.5-30B shapes (52 layers, `d_model=6656`, `ffn=19968`) achieved `4,028–4,306 t/s` (`232.4 TOPS` on `FFN_GU M=2048`).
+   - Accuracy vs baseline `W4A8` (64 greedy tokens, 2K prompt): `H128=1` `64/64` (`mean_abs_dlogp=0.0014`), `H128=0` `64/64` (`mean_abs_dlogp=0.0030`).
+   - End-to-end 16K cold prefill (16,170 tokens, `245 W`, `SW Power Cap 0x4` sustained at `1,575 MHz`): `I8_GEMM_H128=1,056.0 t/s` (`2.6–5.0x` slower 2-pass unpack), `I8_GEMM_NOH=1,510.2 t/s` (`ub=1024`), `1,400.1 t/s` (`ub=2048, M_TILE=1024`). Mandatory DRAM round-trips (`unpack_w` + `i32->f32` epilogue + `quant_a` + lost `smallops` fusion = `~185 ms/1K tok`) exceeded native fused `W4A8` (`1,739.1 t/s` `ub=1024`, `1,925.1 t/s` `ub=2048`, `2,662 t/s` at 0–8K). Reverted cleanly.
+2. **SwiGLU Single-Pass `ampere_prefill_mul_mat` — Evaluated & Reverted:**
+   - Holding both `x0[4]` and `x1[4]` live raised `P=2, swiglu=true` registers to `238–240` (halving SM occupancy), regressing 16K prefill `1,925 -> 1,576 t/s`. Reverted cleanly (`205–229 REG`, `STACK:0 LOCAL:0`).
+3. **Adopted Native Fused `W4A8` Prefill Upgrades (`u4-kernels.cuh`, `u4.cu`, `ampere_config.json`):**
+   - `ubatch=2048` for `muse-glimmer-1.5-int4` and `muse-glimmer-1.5-ud-q4` (`16K: 1,739.1 -> 1,925.1 t/s`, `0–8K: 2,128 -> 2,662 t/s`). Verified `262K` + DFlash-2 + LoRA VRAM fit: `INT4` `20,322 / 24,576 MiB`, `UD-Q4` `20,437 / 24,576 MiB`.
+   - Spill-free 4-warp x 2-tile `ampere_prefill_mul_mat_nt2` (`lora=false` only, `AMPERE_PREFILL_NT2` auto-enabled for `Q4_US`/`has_s=true`, disabled for `Q4_U`/`has_s=false`). Verified `64/64`, `dlogp=0.000000`, `UD-Q4` `+3.5%` (`1,634.7 -> 1,692.0 t/s`).
+4. **Adopted 8-bit (`P=2`) Verify Path (`u4.cuh`, `u4.cu`, `smallops.cu`, `dflash2-attn.cu`, `dflash2-fuse.cu`):**
+   - Runtime toggles: `AMPERE_U4_VERIFY_BITS` (default `8` for `ncol >= 16`, partial logits stay on `P=3`), `AMPERE_U4_DRAFT_BITS` (default `12`).
+   - All 32 `u4_mul_mat<P=2>` instantiations verified `STACK:0 LOCAL:0`.
+   - `SPEC_TREE_N=32` A/B (`245 W`): `INT4` `tgt 24.50 -> 23.21 ms` (`-5.3%`), `dft 3.26 -> 2.94 ms` (`-9.8%`), `mean len 3.27 -> 3.31`; `UD-Q4` `tgt 25.14 -> 23.64 ms` (`-6.0%`), `96.3 -> 103.1 t/s` (`+7.1%`), `mean len 3.29 -> 3.36`.
+   - Same-prefix parity (96 tokens, `INT4`, `temp=0`): `V8 vs AR` `96/96` (`prefix_mean_dlogp=0.00511`), `V12 vs AR` `96/96` (`prefix_mean_dlogp=0.00136`), `V8=172.1 t/s` vs `V12=171.5 t/s` vs `AR=42.2 t/s`.
+5. **Adopted Cold Boot Repacking Optimizations (`src/llama-q4u.h`, `src/llama-model-loader.cpp`):**
+   - Persistent `q4u_thread_pool` replacing per-tensor/slice `std::thread` spawns.
+   - Single-pass `q4u_classify()` with 64-block serial fast-reject (halves `UD-Q4_K_XL` pre-scan I/O).
+   - Reusable `2 x 32 MiB` pinned host staging double-buffer with dedicated uploader thread overlapping CPU repacking and PCIe DMA (`q4u_double_uploader`).
+   - Load time (`DFlash-2 + LoRA`): `INT4` `13.79–15.05 s -> 11.41 s` (`80K`) / `12.30 s` (`262K` `inproc` + lazy `mmproj`), `UD-Q4` `14.38 s -> 11.44 s` (`80K`).
+
+### Verification & Patch Status
+- `build-v2.bat`: exit 0 (`381/381` audited kernels `0 B` spill; 14/14 `ampere_prefill_mul_mat*` `0 B` spill; 32/32 `u4_mul_mat<P=2>` `0 B` spill).
+- `cargo test --workspace`: 11/11 PASS. `test-reasoning-budget.cpp`: 17/17 PASS.
+- `64K NIAH`: PASS on both `INT4` and `UD-Q4`.
+- Live `ampere-turbo.exe` (`inproc`, `262K`, `ubatch=2048`): exact `"391"` answer (`134.0 t/s`), `/v1/status` reports `thinking_guard: 256/8`, `eom_guard.enabled: true`, `mmproj.lazy: true`.
+- Re-exported `patches/ampere-v2.patch` (`362,737 B`, LF, UTF-8 no BOM, 23 files) and verified clean 10-patch apply on detached `llama.cpp @ 2fead039fe2fd66454700420662ccb7132ef6f09` (`FILES_COMPARED=86`, `MISMATCH=0`).
+- Note: Final `final_bench_245w.py` ran with ~122 W desktop/overlay/Parsec background idle power draw on the 245 W board limit (`SW Power Cap 0x4`); clean idle conditions are recommended for absolute `t/s` chart regeneration.
+- Not committed or pushed (awaiting user request).
+
+---
+
 ## Option B Full-Stack Prefill Optimization (`UD-Q4_K_XL` / `INT4-Q4_K`, `W4A8`, `AMPERE_SPARSE_PREFILL=0`)
 
 ### Goal
@@ -478,4 +515,117 @@ Port `Basalt-Ampere`-style thinking-only loop and fenced-codeblock breakers into
   - Normal `256/8`: `17 * 23` -> `'391'`, `finish=stop`, `loop_triggers=0`, `codeblock_triggers=0`.
   - Trigger `256/1`: logged `[ampere-thinking-guard] triggered (reason=codeblocks, completed=1, limit=1) -> closing thinking block`, emitted clean final answer `'Both bubble sort and insertion sort are O(n²), but insertion sort is generally faster on nearly sorted data.'`, `codeblock_triggers=1`.
 - Clean 10-patch detached worktree apply (`2fead039fe2fd66454700420662ccb7132ef6f09`): **10/10 OK**, `EXTRACTED_KERNELS_IN_WT=0`, `FILES_COMPARED=80`, `MISMATCH=0`.
+- Changes remain local (not committed or pushed).
+
+---
+
+## 280 W Zero-Loss Acceleration Pass (`W4A8` Occupancy & Coalesced Epilogue, `P=2` Spill Elimination)
+
+### Goal
+Maximize stock GGUF `Muse-Glimmer-1.5-30B-INT4-Q4_K` (`Q4_U`) and `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` (`Q4_US`) prefill and decode throughput at `280 W` on RTX 3090 (`sm_86`) with zero weight quantization loss, `0 B` register spills, `0 MiB` permanent VRAM increase, and full LoRA + DFlash-2 + `thinking_guard` + `EOM Guard` preservation.
+
+### Experiments & Root-Cause Findings
+1. **Direct-Read `mma.sync.m16n8k32.s8.s8` (`u4-prefill-s8.cuh`, `S8 v3`) — Evaluated & Reverted:**
+   - Achieved `215.2 TOPS` (`MT=128`) / `202.4 TOPS` (`MT=64`) standalone on `FFN_GU M=2048` (`0 B` spill, `REG:128` for `MT=64`, `REG:240–242` for `MT=128`) and exceeded legacy `W4A8` accuracy (`INT4`: `64/64`, `dl=0.00130` vs `0.00157`; `UD-Q4`: `64/64`, `dl=0.00123` vs `0.00209`).
+   - E2E 16K prefill (`280 W`, `ub=2048`) regressed heavily against native fused `W4A8`: `INT4` `1,151.4` vs `1,830.4 t/s` (`8K` `1,539.3` vs `2,563.4 t/s`); `UD-Q4` `1,444.3` vs `1,637.3 t/s` (`8K` `1,994.7` vs `2,106.7 t/s`).
+   - Root cause (confirmed via `LPROF=3`, SASS inspection, and GPU telemetry `ub=512` vs `2048`): `S8` was compute/issue-bound (`1,228.4` vs `1,242.1 t/s`) due to per-128 metadata/dequant SASS overhead (`278 IMAD / 132 FFMA / 68 FMUL / 68 I2FP`) plus un-fused Gate+Up DRAM round-trips (`~25.5 GB/chunk`), whereas native `W4A8` shares the same `284 TOPS` hardware peak with zero unpack instructions and 1-pass fused SwiGLU. Reverted cleanly.
+2. **Adopted Native Fused `W4A8` Prefill Upgrades (`u4.cu`, `u4-kernels.cuh`):**
+   - Added `cudaFuncAttributePreferredSharedMemoryCarveout = 100` to `ampere_prefill_launch_kernel` and `ampere_prefill_launch_nt2`, raising per-SM shared memory from `64 KiB` to `100 KiB` so `P=2` kernels (`33.5 KiB/CTA`) run at `2 CTAs/SM`.
+   - Added a bank-conflict-free `[64][132]` FP32 SMEM staging tile (`33,792 B <= 34,304 B`, `0 B` extra SMEM) for 100% coalesced `float4` global stores in `ampere_prefill_mul_mat` (`P >= 2 && !lora`) and `ampere_prefill_mul_mat_nt2` (`P >= 2`). Keeping the scalar epilogue for `lora=true` eliminated an 8 B stack spill on `has_s=false` and kept both `has_s=false/true` at `REG:128, STACK:0` (`2 CTAs/SM`).
+   - Evaluated `__launch_bounds__(256, 2)` on `swiglu=true` -> spilled `STACK:256/264`; reverted to `__launch_bounds__(256)` (`REG:225–231, STACK:0`).
+   - No-DFlash `-c 32768` A/B (`280 W`, `ub=2048`, LoRA ON): `UD-Q4` `pp16k 1,637.3 -> 1,790.3 t/s` (`log16k 1,867.5 -> 2,072.6 t/s`, `+11.0%`), `log8k 2,106.7 -> 2,461.8 t/s` (`+16.9%`), `vs12 = 64/64 (100.0%) dl=0.00209`; `INT4` `log8k 2,570.2 t/s`, `log16k 2,069.8 t/s`, `vs12 = 64/64 (100.0%) dl=0.00157`.
+   - Kept `AMPERE_PREFILL_NT2` auto-default = `has_s` and `ubatch = 2048` (`ub=4096` regressed 16K: `INT4 1,657.5`, `UD-Q4 1,575.5 t/s`).
+3. **Decode Spill Elimination & Tuning (`u4.cu`):**
+   - Eliminated 3 hidden spills in `u4_mul_mat<P=2, ncg=4, swiglu=true>` (`REG:255 STACK:8/32`) by switching `P=2, ncg=4, swiglu=true` to `(nt=2, nw=2, nv=2)` (`ncol > 32`) and `(nt=2, nw=2, nv=1)` (`ncol <= 32`).
+   - A/B tested `AMPERE_U4_DRAFT_BITS=12` vs `8`: `12` won (`INT4` `111.4/140.7 step=29.58ms` vs `110.7/141.3 step=29.65ms`; `UD-Q4` `119.9/144.2 step=27.88ms` vs `118.5/138.1 step=28.56ms`). Kept default `12`.
+   - A/B tested `ncg=2` `u4_select<2>` layouts (`SEL=0` original vs `SEL=1 (2,4)` vs `SEL=2 (4,4)/(2,4)/(4,2)`): `SEL=0` won decisively (`INT4` `step=27.83ms` vs `28.91/29.30ms`; `UD-Q4` `step=29.29ms` vs `31.36/32.61ms`). Removed temporary selector env var.
+
+### Verification Results (`280 W` Clean Before vs After, `-c 81920`, DFlash-2 + LoRA, `SPEC_TREE_N=32`, `ub=2048`)
+- **Build & Spill Audits:** `build-v2.bat` exit `0`; `audit-ptxas.ps1 -Strict`: **381/381** `0 B` spill; explicit `cuobjdump --dump-resource-usage` across all 14 `ampere_prefill_mul_mat*` + all 32 `u4_mul_matILi2*`: **`TOTAL=46 SPILLS=0`**.
+- **Tests:** `cargo test --workspace`: **11/11 PASS**; `test-reasoning-budget.cpp`: **17/17 PASS** + UTF-8 boundary OK.
+- **`INT4-Q4_K`:** `load 12.01 -> 11.63 s` | `PP16K 1,597.0 -> 1,620.4 t/s` (`log8k 2,277.4`, `log16k 1,888.7 t/s`) | `PP64K 1,452.2 t/s` | `CODE512 107.0 t/s` | `JSON384 125.5 -> 143.7 t/s` (`+14.5%`) | `LPROF2 step 30.31 -> 29.52 ms`, `tgt 25.49 -> 25.02 ms`, `dft 3.19 ms` | `V8 vs AR 96/96 (100.0%) dl=0.00100` | `64K NIAH PASS` (`'BLUE-FALCON-74921'`).
+- **`UD-Q4_K_XL`:** `load 14.34 -> 10.83 s` (`-24.5%`) | `PP16K 1,460.7 -> 1,582.0 t/s` (`+8.3%`, `log8k 2,185.0`, `log16k 1,830.4 t/s`) | `PP64K 1,433.8 -> 1,434.8 t/s` | `CODE512 108.6 t/s` | `JSON384 141.5 t/s` | `LPROF2 step 29.08 ms`, `tgt 24.61 ms`, `dft 3.26 ms` | `V8 vs AR 96/96 (100.0%) dl=0.00148` | `64K NIAH PASS` (`'BLUE-FALCON-74921'`).
+- **Live `ampere-turbo.exe` (`inproc`, `262K`):** exact `'391'` (`241.2 t/s`), `20,731 / 24,576 MiB`, `thinking_guard: {loop_tokens: 256, max_codeblocks: 8}`, `eom_guard.enabled: true`.
+- **Patch Export:** Re-exported `patches/ampere-v2.patch` (`367,252 B`, LF, UTF-8 no BOM, 23 files). Clean 10-patch detached worktree apply over `2fead039fe2fd66454700420662ccb7132ef6f09`: **`FILES_COMPARED=80 MISMATCH=0`**.
+- Changes remain local (not committed or pushed).
+
+---
+
+## Option A Dedicated Tile Redesign (`u4_verify16_kernel` + `SPEC_TREE_N=16`, LoRA ON, `280 W`)
+
+### Goal
+Redesign the prefill `SwiGLU` tile and decode `M <= 16` (`P=2, ncg=2`) verify kernel on RTX 3090 (`280 W`, zero weight quantization loss, LoRA ON, DFlash-2 `--spec-type draft-dflash --spec-draft-n-max 15`, `0 B` register spills, `0 MiB` permanent VRAM increase).
+
+### Key Diagnostics & Experiments
+1. **Corrected Benchmark Flag & Roofline Diagnosis:**
+   - Earlier decode script omitted `--spec-type draft-dflash --spec-draft-n-max 15` (fell back to `n_max=3`, capping decode at `107–144 t/s`). With real `ampere-turbo` flags (`n_max=15`, LoRA ON): `INT4` `CODE 168.9 / JSON 206.0 / MATH 302.2 t/s` (`ml=3.87/5.25/7.10`); LoRA OFF: `CODE 159.6 / JSON 256.0 / MATH 333.2 t/s` (`ml=3.84/5.80/7.51`).
+   - Verified `DS_SM86` (`Muse 3.8bpw`, `290 W`) runs `27.15–28.60 ms/step` (near parity with `ampere-turbo`); `405–498 t/s` on Thinking ON stems from higher `mean len` (`11–14`), whereas OpenUncensored LoRA drift lowers DFlash-2 acceptance by `10–20%`.
+   - `LPROF=3` decode breakdown (`INT4`, `23.5 ms` verify): `SwiGLU` `11.81 ms` (`50.2%`), `ffn_down + LoRA` `6.19 ms` (`26.3%`), `QKV` `2.49 ms`, `attn_out + LoRA` `3.20 ms`, `drafter` `3.01 ms`.
+2. **Prefill `ampere_prefill_swiglu_2d` (`4x2`, `64x64`) — Evaluated & Reverted:**
+   - With sequential Gate/Up loading + `__launch_bounds__(256, 2)`, hit `REG:127/128 STACK:0` (`2 CTAs/SM`) and bit-identical accuracy (`INT4: 64/64 dl=0.00068`; `UD-Q4: 64/64 dl=0.00133`).
+   - Regressed prefill vs `8x1` (`128x64`): `INT4 1,803.6 -> 1,081.3 t/s` (`8K 2,401.9 -> 1,744.8`), `UD-Q4 1,635.4 -> 1,454.8 t/s` (`8K 2,250.1 -> 1,945.2`) due to doubled `grid.y` (`156 -> 312`), doubled activation `cp.async` traffic, and serialized weight loads. Cleanly reverted.
+3. **Decode `u4_verify16_kernel<NW, NV, swiglu, lora, has_s>` (`u4-kernels.cuh`, `u4.cu`) — Adopted for `SwiGLU`:**
+   - Fixed `dim3(32, k.warps)` thread indexing (`lane=threadIdx.x`, `warp=threadIdx.y`, `tid=warp*32+lane`).
+   - Added 2-stage `cp.async` SMEM activation staging (`17,152 B` for `NW=2, NV=4`) with `PreferredSharedMemoryCarveout=100` and fixed `u4_first` (`k_warps = NW`).
+   - Cut `SwiGLU` (`P=2, ncg=2`) registers from `204–218` down to **`98` (`has_s=false`) / `114` (`has_s=true`), `STACK:0 LOCAL:0`**.
+   - Rejected `DN1/DN2` (`nt=1, nw=6/4`), `DN3` (`verify16` on `lora`), and `PL1` (`verify16` on `plain`) after A/B regression; retained single `AMPERE_U4_VERIFY16` toggle (default `1` -> `u4_get_verify16<2, 4, true, false, has_s>()`).
+4. **DFlash-2 Tree Sweep (`LoRA ON`, `SPEC_TREE_N` / `SPEC_TREE_GROW`):**
+   - Swept `N=32 (0.01,0.25,0.5)`, `N=24 (0.02,0.30,0.55)`, `N=32 (0.05,0.35,0.65)`, and `N=16 (0.01,0.25,0.5)`.
+   - `SPEC_TREE_N=16` guarantees 100% of verify rounds execute inside `M <= 16` (`u4_verify16_kernel`, zero `n=24` spillover). Updated `ampere_config.json` `spec_tree_n: 32 -> 16` on both `muse-glimmer-1.5-int4` and `muse-glimmer-1.5-ud-q4` (UTF-8 no BOM).
+   - Isolated `N=16` paired A/B (`LEG -> SW1`, clean 9% idle GPU): `INT4` `avg 191.7 -> 205.2 t/s (+7.0%)`, `step 30.96 -> 29.00 ms (-1.96 ms)`, `tgt 26.37 -> 24.65 ms (-1.72 ms)`; `UD-Q4` `avg 195.6 -> 210.2 t/s (+7.5%)`.
+   - `V8 vs AR` same-prefix parity (`SW1`): `INT4 96/96 (100.0%) dl=0.00127`, `UD-Q4 96/96 (100.0%) dl=0.00102`.
+
+### Final Verification Results (`280 W`, `LoRA ON`, `SPEC_TREE_N=16`, `VERIFY16=1`)
+- **Build & Spill Audits:** `build-v2.bat` exit `0`; `audit-ptxas.ps1 -Strict`: **381/381** `0 B` spill; explicit `cuobjdump --dump-resource-usage` across all 14 `ampere_prefill*` + 2 `u4_verify16_kernel` + 32 `u4_mul_matILi2*`: **`TOTAL=48 SPILLS=0`**.
+- **Tests:** `cargo test --workspace`: **11/11 PASS**; `test-reasoning-budget.cpp`: **17/17 PASS** + UTF-8 boundary OK.
+- **`INT4-Q4_K`** (16% desktop background GPU load noted during final sweep): `PF16K 1,543.3 t/s` (`8k 2,290.2`, `16k 1,805.1 t/s`, `vs12=64/64 dl=0.00068`) | `load 12.45 s` | `CLEAN avg=189.1 t/s` (`CODE 118.8 / JSON 169.1 / MATH 234.2 / REAS 234.3`) | `LPROF2 avg=200.6 t/s` (`step 31.04 ms, tgt 26.48 ms, dft 3.41 ms`) | `64K NIAH PASS` (`'BLUE-FALCON-74921'`).
+- **`UD-Q4_K_XL`**: `PF16K 1,581.7 t/s` (`8k 2,148.8`, `16k 1,800.1 t/s`, `vs12=64/64 dl=0.00133`) | `load 11.12 s` | `CLEAN avg=194.5 t/s` (`CODE 129.5 / JSON 181.8 / MATH 250.2 / REAS 216.7`) | `LPROF2 avg=203.2 t/s` (`step 31.82 ms, tgt 27.14 ms, dft 3.57 ms`) | `64K NIAH PASS` (`'BLUE-FALCON-74921'`).
+- **Live `ampere-turbo.exe` (`inproc`, `262K`):** exact `'391'` (`213.5 t/s`), `20,706 / 24,576 MiB`, `load=16.20 s`, `thinking_guard={loop_tokens:256, max_codeblocks:8}`, `eom_guard.enabled=true`, `CUDA_GRAPH_ERRS=0`.
+- **Patch Export:** Re-exported `patches/ampere-v2.patch` (`380,416 B`, LF, UTF-8 no BOM, 23 files). Clean 10-patch detached worktree apply over `2fead039fe2fd66454700420662ccb7132ef6f09`: **`FILES_COMPARED=80 MISMATCH=0`**.
+- Changes remain local (not committed or pushed).
+
+---
+
+## Option A VRAM Config Update (`image_max_tokens: 2048`, `lazy_mmproj: false`)
+
+### Goal
+Keep all model components (30B target + DFlash-2 drafter + OpenUncensored LoRA + vision `mmproj`) permanently resident in RTX 3090 24 GB VRAM at startup while eliminating late-load VRAM spikes and preserving full `262K` context, `q8_0` KV cache, and `ubatch=2048` text throughput.
+
+### Changes
+- **`ampere_config.json`** (local, gitignored, UTF-8 no BOM): Updated `muse-glimmer-1.5-ud-q4` and `muse-glimmer-1.5-int4` from `"image_max_tokens": 4096` (default `"lazy_mmproj": true`) to `"image_max_tokens": 2048` and `"lazy_mmproj": false`. `loyal-6gb-chips-q8` remains unchanged (no `mmproj_file`).
+- No source code, CUDA kernel, or patch changes required.
+
+### Verification
+- JSON validation: valid UTF-8 without BOM; `muse-glimmer-1.5-ud-q4` and `muse-glimmer-1.5-int4` both report `(2048, False)`.
+- Live `ampere-turbo.exe serve` (`inproc`, default `muse-glimmer-1.5-int4`, desktop WDDM baseline `1,360 MiB` included):
+  - Ready in `13.4 s`; `/v1/status` and `/api/mmproj/status`: `mmproj: {loaded: true, lazy: false}`, `eom_guard.enabled=true`, `thinking_guard={loop_tokens: 256, max_codeblocks: 8}`.
+  - Boot idle VRAM: **`22,373 / 24,576 MiB`** (`2,203 MiB` free; down from `23,670 MiB` after late `mmproj` load at `image_max_tokens=4096`).
+  - Short request (`"What is 17 * 23?"`): `finish_reason=stop`, `'391'`, `211.09 t/s`, **`22,685 / 24,576 MiB`**.
+  - 3K prefill containing `"image_url"` (`3,211` prompt tokens): `finish_reason=stop`, `'OK'`, `1,698.48 t/s`, **`22,744–22,810 / 24,576 MiB`** (`1,766–1,832 MiB` free, no secondary `mmproj` VRAM jump).
+- `git status --short`: `ampere_config.json` remains gitignored; only `AGENTS.md`, `SUMMARY.md`, and `patches/ampere-v2.patch` are modified locally (not committed or pushed).
+
+---
+
+## Option A Full Benchmark Refresh (245 W, `LoRA ON/OFF`, `AMPERE_SPARSE_PREFILL=64`, `IQ3_XXS` Excluded)
+
+### Goal
+Re-benchmark the current `ampere-turbo.exe` (`inproc`, `u4_verify16_kernel`, `SPEC_TREE_N=16`, `ubatch=2048`, resident `mmproj` with `image_max_tokens=2048`, `245 W`, `AMPERE_BLOCK_KV=0` cold measurement) for `INT4-Q4_K` and `UD-Q4_K_XL` (excluding `IQ3_XXS`), add `LoRA ON` vs. `LoRA OFF` and `AMPERE_SPARSE_PREFILL=64` vs. Dense comparisons, regenerate README charts, and update `README.md` / `README_ko.md`.
+
+### Results (`C:\LLM\benchmark-results\benchmark_v2_option_a\results\`, 38.7 min total)
+- **Full 256K Matrix (`LoRA ON`, Dense Prefill, `cached_tokens=0`):**
+  - `v2 INT4-Q4_K (W4A4)`: short `174.3 t/s` (`103.4 / 185.6 / 303.8 / 116.7 / 162.1`), `16K 2,670.0 / 298.6`, `32K 2,479.8 / 342.6`, `64K 2,128.8 / 308.0`, `120K 1,725.5 / 141.2`, `240K 1,213.5 / 127.7` (`TTFT 198.6 s`), Vision `4/4 (2.02 s)`, NIAH `5/5`, VRAM `21.29 / 22.06 GiB`, Load `12.36 s`.
+  - `v2 INT4-Q4_K (W4A8)`: short `182.3 t/s` (`103.3 / 205.3 / 299.4 / 121.6 / 181.9`), `16K 1,884.3 / 255.4`, `32K 1,797.8 / 330.2`, `64K 1,603.5 / 402.5`, `120K 1,365.0 / 161.5`, `240K 1,024.6 / 139.5` (`TTFT 235.1 s`), Vision `4/4 (2.31 s)`, NIAH `5/5`, VRAM `21.33 / 22.10 GiB`, Load `12.36 s`.
+  - `v2 UD-Q4_K_XL (W4A4)`: short `178.6 t/s` (`102.9 / 189.2 / 312.5 / 121.3 / 166.9`), `16K 2,596.8 / 249.1`, `32K 2,411.2 / 346.4`, `64K 2,083.0 / 337.2`, `120K 1,695.5 / 142.0`, `240K 1,196.4 / 109.2` (`TTFT 201.4 s`), Vision `4/4 (2.06 s)`, NIAH `5/5`, VRAM `21.44 / 22.17 GiB`, Load `17.95 s`.
+  - `v2 UD-Q4_K_XL (W4A8)`: short `183.1 t/s` (`97.7 / 212.9 / 309.6 / 117.0 / 178.4`), `16K 1,878.0 / 349.8`, `32K 1,787.0 / 301.0`, `64K 1,594.5 / 306.4`, `120K 1,356.3 / 144.2`, `240K 1,015.6 / 171.6` (`TTFT 237.1 s`), Vision `4/4 (2.34 s)`, NIAH `5/5`, VRAM `21.44 / 22.21 GiB`, Load `11.80 s`.
+- **`LoRA ON` vs. `LoRA OFF` (`W4A8`, 245 W):**
+  - `INT4-Q4_K`: short avg `182.3 vs 171.7 t/s (+6.2%)`, `16K PP 1,884.3 vs 1,882.1 t/s (+0.1%)`, `NIAH 1/1`.
+  - `UD-Q4_K_XL`: short avg `183.1 vs 183.1 t/s (0.0%)`, `16K PP 1,878.0 vs 1,897.5 t/s (-1.0%)`, `NIAH 1/1`.
+- **`AMPERE_SPARSE_PREFILL=64` vs. Dense (`0`) (`W4A8`, `LoRA ON`, 245 W, `cached_tokens=0`):**
+  - `INT4-Q4_K`: `16K 1,885.4 (+0.1%)` | `32K 1,870.2 (+4.0%)` | `64K 1,889.0 (+17.8%)` | `120K 1,888.2 (+38.3%)` | `240K 1,848.2 (+80.4%, 130.6 s vs 235.1 s)` | `NIAH 5/5`.
+  - `UD-Q4_K_XL`: `16K 1,883.0 (+0.3%)` | `32K 1,863.2 (+4.3%)` | `64K 1,889.3 (+18.5%)` | `120K 1,886.3 (+39.1%)` | `240K 1,841.3 (+81.3%, 131.1 s vs 237.1 s)` | `NIAH 5/5`.
+- **Integrity & Verification:** `32/32` NIAH PASS, `cached_tokens == 0` on all ladder points, `16/16` Vision OCR PASS, `18/18` strict JSON PASS, `236.3–239.5 W avg`, `73–74 C peak`, max VRAM `22,743 MiB`.
+
+### Updated Artifacts & Docs
+- Regenerated `assets/bench-overview.png` (`3294x2371`), `assets/bench-rankings.png` (`3294x2435`), and added `assets/bench-lora-sparse.png` (`3294x2400`) via `build_charts.py` (all visually verified, `IQ3_XXS` removed, Basalt card badge fixed).
+- Updated `README.md` and `README_ko.md` with new tables, charts, `LoRA ON/OFF` breakdown, and `AMPERE_SPARSE_PREFILL=64` scaling table (`IQ3_XXS` removed from benchmark tables and summaries).
 - Changes remain local (not committed or pushed).
