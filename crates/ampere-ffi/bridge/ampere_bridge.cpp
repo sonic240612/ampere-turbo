@@ -10,6 +10,7 @@
 #include "llama.h"
 #include "log.h"
 #include "mtmd-helper.h"
+#include "reasoning-budget.h"
 
 #include <algorithm>
 #include <atomic>
@@ -228,6 +229,7 @@ AMPERE_API ampere_engine_t * ampere_engine_create(
             write_err(err_buf, err_cap, "server_context::load_model failed (check model path and GPU memory)");
             return nullptr;
         }
+        common_reasoning_budget_reset_guard_stats();
 
         engine->routes->update_meta(engine->ctx_server);
 
@@ -443,6 +445,30 @@ AMPERE_API void ampere_engine_eom_guard_stats(ampere_engine_t * engine, int * ou
     }
     if (out_enabled) *out_enabled = engine->ctx_server.is_eom_guard_enabled() ? 1 : 0;
     if (out_triggers) *out_triggers = engine->ctx_server.get_eom_guard_triggers();
+}
+
+AMPERE_API void ampere_engine_thinking_guard_stats(
+    ampere_engine_t * engine,
+    int * out_loop_tokens,
+    int * out_max_codeblocks,
+    uint64_t * out_loop_triggers,
+    uint64_t * out_codeblock_triggers) {
+    auto env_nonneg = [](const char * name, int fallback) -> int {
+        const char * s = std::getenv(name);
+        if (!s || !*s) return fallback;
+        char * endp = nullptr;
+        long v = std::strtol(s, &endp, 10);
+        if (endp == s) return fallback;
+        return v > 0 ? static_cast<int>(v) : 0;
+    };
+    if (out_loop_tokens) *out_loop_tokens = engine ? env_nonneg("AMPERE_THINKING_LOOP_TOKENS", 256) : 0;
+    if (out_max_codeblocks) *out_max_codeblocks = engine ? env_nonneg("AMPERE_THINKING_MAX_CODEBLOCKS", 8) : 0;
+    if (!engine) {
+        if (out_loop_triggers) *out_loop_triggers = 0;
+        if (out_codeblock_triggers) *out_codeblock_triggers = 0;
+        return;
+    }
+    common_reasoning_budget_get_guard_stats(out_loop_triggers, out_codeblock_triggers);
 }
 
 AMPERE_API void ampere_engine_destroy(ampere_engine_t * engine) {

@@ -34,6 +34,14 @@ pub fn build_llama_args(
             "AMPERE_GLIMMER_EOM_GUARD".to_string(),
             if m.eom_guard { "1" } else { "0" }.to_string(),
         ),
+        (
+            "AMPERE_THINKING_LOOP_TOKENS".to_string(),
+            m.thinking_loop_tokens.to_string(),
+        ),
+        (
+            "AMPERE_THINKING_MAX_CODEBLOCKS".to_string(),
+            m.thinking_max_codeblocks.to_string(),
+        ),
     ];
 
     let ngl = m.n_gpu_layers.unwrap_or(999);

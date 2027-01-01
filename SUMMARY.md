@@ -426,3 +426,56 @@ Finalize the `v2` promotion onto `main` after PR #1 (`15725aa`) by archiving v1 
 - Clean detached worktree verification at `2fead039fe2fd66454700420662ccb7132ef6f09`: all 10 patches applied sequentially with exit `0`; `EXTRACTED_KERNELS_IN_WT=0`; LF-normalized SHA256 check across `77` non-build modified/untracked files reported `MISMATCH=0`.
 - Local `llama.cpp` working tree and `build-z7` left untouched; `ampere_config.json` and `run-dashboard-tailscale.bat` excluded.
 - `cargo test --workspace`, JSON validation, README image-link audit, and remote push (`main`, `v1.0`, delete `origin/v2`) verified immediately before closing.
+
+
+---
+
+## HTTP 413 Body Limit Fix, Dashboard Model Picker Width, and Local Tailscale Launchers
+
+### Goal
+- Fix HTTP `413 Failed to buffer the request body: length limit exceeded` encountered in `pi` agent on large contexts/tool histories.
+- Stop long model IDs from truncating with ellipses in the web dashboard model selector popover.
+- Provide Tailscale-only local launchers for `ampere-turbo.exe` while preventing any Tailscale/IP/secret files from entering Git.
+- Sync `pi` agent `models.json` to current configured models without `v2` labels and remove legacy `glimmer-turbo` providers.
+
+### Changes
+- **`crates/ampere-server/src/routes.rs`**: Added `pub const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;` and applied `.layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))` on `build_router()`. Added unit test `routes::tests::accepts_large_4mib_request_body_without_413`.
+- **`serve/web/app.css`**: Updated `.pp.mdl` (`width: max-content; min-width: 320px; max-width: min(640px, calc(calc(100 * var(--vw)) - 24px))`), `.pp .mi.md` (`width: auto`), and `.pp .mi.md .tx > .nm` / `.nm > span` (`overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere;`).
+- **`.gitignore`**: Added `run-v2*-tailscale.bat` and `*-tailscale.bat`.
+- **Local-only untracked launchers** (gitignored, bound strictly to `tailscale ip -4`): `run-v2-tailscale.bat` and `run-v2-lazy-tailscale.bat`.
+- **External `pi` agent config**: Removed `glimmer-turbo-tailscale` and refreshed `ampere-turbo-local` and `ampere-turbo-tailscale` with all 4 models from local `ampere_config.json`.
+
+### Verification
+- `cargo test --workspace`: **10/10 PASS** (0 failures, 0 warnings).
+- `cargo build --release -p ampere-cli`: exit `0` (`target/release/ampere-turbo.exe` rebuilt with embedded CSS and 256 MiB body limit).
+- Live E2E (`127.0.0.1:18089`, `--lazy --backend auto`): `GET /health` `200`, `GET /web/app.css` contains updated `.pp.mdl`/`.nm` rules, `GET /v1/models` matches all 4 `pi` agent model IDs, `4,194,401 B` `POST /v1/chat/completions` returned `503` (not `413`), `STRAY_PROCS=0`.
+- Leak audit across all tracked and untracked-non-ignored files: `0` Tailscale IPs, `0` `.ts.net` hosts, `0` LAN IPs, `0` user home paths, `0` tokens/keys; all `*-tailscale.bat` files verified ignored by `.gitignore`.
+- Changes remain local (not committed or pushed).
+
+
+---
+
+## Thinking Loop & Codeblock Breaker (`thinking_loop_tokens=256`, `thinking_max_codeblocks=8`)
+
+### Goal
+Port `Basalt-Ampere`-style thinking-only loop and fenced-codeblock breakers into `ampere-turbo`, adding 2–64-token periodic cycle detection alongside single-token repetition detection, with default `thinking_loop_tokens = 256` and `thinking_max_codeblocks = 8`.
+
+### Changes
+- **`llama.cpp/common/reasoning-budget.{h,cpp}`**: Added `common_reasoning_budget_set_loop_guard()`, `common_reasoning_budget_get_guard_stats()`, `common_reasoning_budget_reset_guard_stats()`, and `common_reasoning_budget_feed_codeblock_piece()`. Inside `REASONING_BUDGET_COUNTING` only (answers untouched), detects single-token repeats, 2–64-token periodic cycles across `loop_tokens`, and completed line-start fenced markdown code blocks (` ``` `). Forces UTF-8-safe close (`REASONING_BUDGET_WAITING_UTF8` -> `REASONING_BUDGET_FORCING`), falling back to `end_seqs.front()` when `forced_tokens` is empty.
+- **`llama.cpp/common/sampling.cpp`**: Added live `getenv()` lookup for `AMPERE_THINKING_LOOP_TOKENS` (default `256`) and `AMPERE_THINKING_MAX_CODEBLOCKS` (default `8`), arming `rbudget` even when `reasoning_budget_tokens < 0` if either guard is active.
+- **`llama.cpp/tests/test-reasoning-budget.cpp`**: Added 5 unit tests covering single-token loop, periodic cycle (`p=4`), answer-phase no-op (`DONE`), inline/unclosed fences vs 2 completed fences, and empty `forced_tokens` fallback.
+- **`crates/ampere-ffi/bridge/ampere_bridge.{h,cpp}` & `crates/ampere-ffi/src/lib.rs`**: Exported `ampere_engine_thinking_guard_stats` and reset stats in `ampere_engine_create`.
+- **`crates/ampere-core/src/config.rs`, `ampere-engine/src/{args,backend,inproc,llama_proc}.rs`, `ampere-server/src/routes.rs`, `ampere-cli/src/main.rs`**: Added `thinking_loop_tokens` (`256`) and `thinking_max_codeblocks` (`8`) config fields, live env propagation, `/v1/status` `thinking_guard` telemetry, `GUARD` column in `ampere-turbo models`, and config default unit test.
+- **`ampere_config.json` & `ampere_config.example.json`**: Set explicit `"thinking_loop_tokens": 256` and `"thinking_max_codeblocks": 8` on all model entries (UTF-8 no BOM).
+- **`patches/ampere-v2.patch`**: Re-exported (`326,288 B`, LF, no BOM, `18 files changed, 692 insertions(+), 5691 deletions(-)`).
+- **`README.md`, `README_ko.md`, `AGENTS.md`**: Documented the thinking guard features, patch #10 update, and env vars.
+
+### Verification
+- `build-v2.bat`: exit `0`; `audit-ptxas.ps1 -Strict`: **381/381** `sm_86` kernels, `Max REG: 255`, `Spill count: 0`.
+- C++ `test-reasoning-budget.cpp`: **17/17 PASS** + UTF-8 boundary detection OK.
+- `cargo test --workspace`: **11/11 PASS** (0 warnings).
+- Live `inproc` DFlash-2 E2E (`muse-glimmer-1.5-int4`, port `18089`):
+  - Normal `256/8`: `17 * 23` -> `'391'`, `finish=stop`, `loop_triggers=0`, `codeblock_triggers=0`.
+  - Trigger `256/1`: logged `[ampere-thinking-guard] triggered (reason=codeblocks, completed=1, limit=1) -> closing thinking block`, emitted clean final answer `'Both bubble sort and insertion sort are O(n²), but insertion sort is generally faster on nearly sorted data.'`, `codeblock_triggers=1`.
+- Clean 10-patch detached worktree apply (`2fead039fe2fd66454700420662ccb7132ef6f09`): **10/10 OK**, `EXTRACTED_KERNELS_IN_WT=0`, `FILES_COMPARED=80`, `MISMATCH=0`.
+- Changes remain local (not committed or pushed).

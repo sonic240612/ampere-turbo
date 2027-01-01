@@ -4,7 +4,7 @@ use ampere_core::media::normalize_video_requests;
 use ampere_core::reasoning::apply_dynamic_reasoning_budget;
 use ampere_engine::backend::{ForwardBody, ForwardRequest};
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -21,6 +21,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tower_http::cors::{Any, CorsLayer};
+
+/// Maximum HTTP request body accepted by the server (256 MiB).
+/// Allows large 256K-token prompts, tool histories, and base64 image/video payloads
+/// without tripping axum's default 2 MiB body buffer limit (HTTP 413).
+pub const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let cors = CorsLayer::new()
@@ -59,6 +64,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/sleep", post(sleep_handler))
         .route("/wake", post(wake_handler))
         .fallback(proxy_fallback_handler)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(cors)
         .with_state(state)
 }
@@ -151,6 +157,12 @@ async fn status_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
         "loading": bsnap.loading,
         "mmproj": { "loaded": bsnap.mmproj_loaded, "lazy": bsnap.mmproj_lazy },
         "eom_guard": { "enabled": bsnap.eom_guard_enabled, "triggers": bsnap.eom_guard_triggers },
+        "thinking_guard": {
+            "loop_tokens": bsnap.thinking_loop_tokens,
+            "max_codeblocks": bsnap.thinking_max_codeblocks,
+            "loop_triggers": bsnap.thinking_loop_triggers,
+            "codeblock_triggers": bsnap.thinking_codeblock_triggers,
+        },
         "started": st.started_at,
         "uptime_s": now.saturating_sub(st.started_at),
         "live": snap.get("live").cloned().unwrap_or_else(|| json!({})),
@@ -645,5 +657,96 @@ async fn proxy_fallback_handler(
             }
             r
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ampere_core::config::AmpereConfig;
+    use ampere_core::logs::LogRing;
+    use ampere_core::monitor::RequestMonitor;
+    use ampere_engine::hardware::HardwareSampler;
+    use ampere_engine::llama_proc::LlamaServerBackend;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn accepts_large_4mib_request_body_without_413() {
+        let cfg = AmpereConfig::default();
+        let root = std::env::temp_dir();
+        let totals_path = root.join(format!(
+            "ampere_routes_test_totals_{}.json",
+            std::process::id()
+        ));
+        let logs = LogRing::new(None);
+        let state_notify = Arc::new(Notify::new());
+        let backend = LlamaServerBackend::new(
+            cfg.clone(),
+            root.clone(),
+            "127.0.0.1".to_string(),
+            0,
+            None,
+            Arc::clone(&logs),
+            Arc::clone(&state_notify),
+        );
+        let hw = HardwareSampler::new();
+        let monitor = Arc::new(RequestMonitor::new(8));
+        let state = AppState::new(
+            cfg,
+            root,
+            totals_path.clone(),
+            backend,
+            hw,
+            logs,
+            monitor,
+            state_notify,
+        );
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let health = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("health request");
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let big_text = "x".repeat(4 * 1024 * 1024);
+        let payload = serde_json::to_vec(&json!({
+            "model": "test",
+            "messages": [{ "role": "user", "content": big_text }],
+        }))
+        .unwrap();
+        assert!(payload.len() > 4 * 1024 * 1024);
+
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("content-type", "application/json")
+            .body(payload)
+            .send()
+            .await
+            .expect("large chat request");
+        assert_ne!(
+            resp.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "axum rejected 4 MiB request with HTTP 413"
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        server.abort();
+        let _ = std::fs::remove_file(totals_path);
     }
 }

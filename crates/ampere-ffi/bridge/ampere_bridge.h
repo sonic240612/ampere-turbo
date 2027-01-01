@@ -59,4 +59,11 @@ AMPERE_API int  ampere_engine_unload_mmproj(ampere_engine_t * engine, char * err
 
 AMPERE_API void ampere_engine_eom_guard_stats(ampere_engine_t * engine, int * out_enabled, uint64_t * out_triggers);
 
+AMPERE_API void ampere_engine_thinking_guard_stats(
+    ampere_engine_t * engine,
+    int * out_loop_tokens,
+    int * out_max_codeblocks,
+    uint64_t * out_loop_triggers,
+    uint64_t * out_codeblock_triggers);
+
 AMPERE_API void ampere_engine_destroy(ampere_engine_t * engine);

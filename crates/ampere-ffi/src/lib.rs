@@ -61,6 +61,13 @@ type FnEomGuardStats = unsafe extern "C" fn(
     out_enabled: *mut c_int,
     out_triggers: *mut u64,
 );
+type FnThinkingGuardStats = unsafe extern "C" fn(
+    engine: *mut AmpereEngineRaw,
+    out_loop_tokens: *mut c_int,
+    out_max_codeblocks: *mut c_int,
+    out_loop_triggers: *mut u64,
+    out_codeblock_triggers: *mut u64,
+);
 type FnDestroy = unsafe extern "C" fn(engine: *mut AmpereEngineRaw);
 
 struct BridgeFns {
@@ -74,6 +81,7 @@ struct BridgeFns {
     ensure_mmproj: FnMmprojAction,
     unload_mmproj: FnMmprojAction,
     eom_guard_stats: FnEomGuardStats,
+    thinking_guard_stats: Option<FnThinkingGuardStats>,
     destroy: FnDestroy,
 }
 
@@ -134,6 +142,8 @@ impl BridgeLib {
         let unload_mmproj: FnMmprojAction = unsafe { *lib.get(b"ampere_engine_unload_mmproj\0")? };
         let eom_guard_stats: FnEomGuardStats =
             unsafe { *lib.get(b"ampere_engine_eom_guard_stats\0")? };
+        let thinking_guard_stats: Option<FnThinkingGuardStats> =
+            unsafe { lib.get(b"ampere_engine_thinking_guard_stats\0").ok().map(|s| *s) };
         let destroy: FnDestroy = unsafe { *lib.get(b"ampere_engine_destroy\0")? };
 
         let ver = unsafe { version() };
@@ -155,6 +165,7 @@ impl BridgeLib {
                 ensure_mmproj,
                 unload_mmproj,
                 eom_guard_stats,
+                thinking_guard_stats,
                 destroy,
             }),
         })
@@ -557,6 +568,23 @@ impl InProcessEngine {
         let mut triggers: u64 = 0;
         unsafe { (self.fns.eom_guard_stats)(self.raw, &mut enabled, &mut triggers) };
         (enabled != 0, triggers)
+    }
+
+    pub fn thinking_guard_stats(&self) -> (u32, u32, u64, u64) {
+        let Some(f) = self.fns.thinking_guard_stats else {
+            return (0, 0, 0, 0);
+        };
+        let mut loop_tok: c_int = 0;
+        let mut max_cb: c_int = 0;
+        let mut loop_trig: u64 = 0;
+        let mut cb_trig: u64 = 0;
+        unsafe { f(self.raw, &mut loop_tok, &mut max_cb, &mut loop_trig, &mut cb_trig) };
+        (
+            loop_tok.max(0) as u32,
+            max_cb.max(0) as u32,
+            loop_trig,
+            cb_trig,
+        )
     }
 }
 

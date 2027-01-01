@@ -63,6 +63,10 @@ pub struct BackendSnapshot {
     pub mmproj_lazy: bool,
     pub eom_guard_enabled: bool,
     pub eom_guard_triggers: u64,
+    pub thinking_loop_tokens: u32,
+    pub thinking_max_codeblocks: u32,
+    pub thinking_loop_triggers: u64,
+    pub thinking_codeblock_triggers: u64,
 }
 
 pub struct ForwardRequest {

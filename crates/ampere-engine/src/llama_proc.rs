@@ -459,6 +459,10 @@ impl EngineBackend for LlamaServerBackend {
             mmproj_lazy: cur_cfg.is_some_and(|m| m.mmproj_file.is_some() && m.lazy_mmproj),
             eom_guard_enabled: cur_cfg.is_some_and(|m| m.eom_guard),
             eom_guard_triggers: 0,
+            thinking_loop_tokens: cur_cfg.map(|m| m.thinking_loop_tokens).unwrap_or(0),
+            thinking_max_codeblocks: cur_cfg.map(|m| m.thinking_max_codeblocks).unwrap_or(0),
+            thinking_loop_triggers: 0,
+            thinking_codeblock_triggers: 0,
         }
     }
 

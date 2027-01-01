@@ -119,6 +119,10 @@ pub struct ModelConfig {
     pub lazy_mmproj: bool,
     #[serde(default = "default_true")]
     pub eom_guard: bool,
+    #[serde(default = "default_thinking_loop_tokens")]
+    pub thinking_loop_tokens: u32,
+    #[serde(default = "default_thinking_max_codeblocks")]
+    pub thinking_max_codeblocks: u32,
     #[serde(default)]
     pub n_gpu_layers: Option<i32>,
     #[serde(default)]
@@ -175,6 +179,12 @@ fn default_top_p() -> f64 {
 }
 fn default_top_k() -> i32 {
     64
+}
+fn default_thinking_loop_tokens() -> u32 {
+    256
+}
+fn default_thinking_max_codeblocks() -> u32 {
+    8
 }
 
 impl AmpereConfig {
@@ -288,5 +298,21 @@ impl ModelConfig {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("I have enough information; answer now.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_config_defaults_thinking_guards() {
+        let m: ModelConfig = serde_json::from_value(serde_json::json!({
+            "id": "test",
+            "model_file": "test.gguf"
+        }))
+        .unwrap();
+        assert_eq!(m.thinking_loop_tokens, 256);
+        assert_eq!(m.thinking_max_codeblocks, 8);
     }
 }

@@ -41,6 +41,7 @@ Ampere Turbo v2가 `main` 브랜치의 기본 엔진으로 정식 승격되었�
 - **Rank-1 LoRA `W4A8` 프리필 퓨전:** `ampere_prefill_mul_mat`, `smallops_attn_combine_u4`, `iq3u4_q4u_prefill_kernel`에 rank-1 `lora_a`/`lora_b`를 직접 퓨전해 LoRA 적용 모델의 프리필 폴백 손실을 제거했습니다.
 - **Lazy `mmproj` 비전 로딩:** 첫 멀티모달 요청(또는 `POST /api/mmproj/load`) 전까지 `mmproj` 로드를 지연해 텍스트 전용 시 **약 3.9 GiB VRAM**을 절약하고, `POST /api/mmproj/unload`로 **약 3.5 GiB**를 즉시 회수합니다.
 - **Glimmer `EOM Guard`:** `to=self` / `to=commentary` 구간에서 조기 `<|eot|>` 종료를 감지해 최대 6회까지 `<|eom|>`으로 보정합니다.
+- **씽킹 루프 & 코드블록 차단기:** 씽킹 블록(`REASONING_BUDGET_COUNTING`) 내부에서만 동작하며, 단일 토큰 또는 2–64토큰 주기 패턴이 `thinking_loop_tokens`(기본 `256`) 동안 연속 반복되거나 펜스 코드블록이 `thinking_max_codeblocks`(기본 `8`)개 완료되면 UTF-8 경계를 지켜 씽킹을 닫고 답변으로 전환합니다(본문 답변은 건드리지 않음).
 - **통합 빌드 및 CLI:** `build-v2.bat`(C++/CUDA 빌드 + 엄격 스필 감사 + Rust 릴리스), `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, `ampere-turbo bench`.
 
 ---
@@ -111,7 +112,7 @@ Ampere Turbo v2가 `main` 브랜치의 기본 엔진으로 정식 승격되었�
 | 7 | `patches/iq3-u4.patch` | 11모드 `GSQ-RCO-IQ3_XXS` 엔진 v2+(디코드 커널, per-256 인레지스터 INT8 스케일 폴딩, LDC-free FP32 역수 ALU, `Q80_U4`, `IQ4X_U4` shortlist, `smallops` 퓨전) 및 1-shot `IQ3_U4 -> Q4_U` (136 B/256) 임시 풀 언팩 기반 568 TOPS `m16n8k64.s4` 프리필 GEMM + SwiGLU 퓨전 (`AMPERE_IQ3_PREFILL_BITS=4\|8\|0`, 기본값 `4`) |
 | 8 | `patches/ampere-longctx.patch` | `NoPE + SWA` 동적 Block-KV 캐시 재조립(`AMPERE_BLOCK_KV=1`) 및 `smallops` 내장 `O(1)` 근사 스파스 글로벌 어텐션(`AMPERE_SPARSE_DECODE=160`, `AMPERE_SPARSE_PREFILL=0`) |
 | 9 | `patches/ampere-prefill-v2.patch` | 2-stage `cp.async.cg.L2::128B` `ampere_prefill_mul_mat` 파이프라인, `smallops` 프리필 활성화 퓨전(`AMPERE_PREFILL_SO_FUSE=1`), 무스필 `W=8` `-INFINITY` 마스크 스킵 FlashAttention(`GLIMMER_ATTN_W8=1`), wave-quantization chunking(`AMPERE_ATTN_WAVE_CHUNKS=1`) |
-| 10 | `patches/ampere-v2.patch` | `kernels/sm86/` 분리 커널 중복 제거, `-DAMPERE_KERNELS_DIR` / `-DAMPERE_BRIDGE_DIR` CMake 훅, Lazy `mmproj`(`AMPERE_LAZY_MMPROJ`), Glimmer `EOM Guard`(`AMPERE_GLIMMER_EOM_GUARD`), Rank-1 LoRA `W4A8` 프리필 퓨전(`u4`/`smallops`), 프리필 env 라이브 `getenv()` 전환 |
+| 10 | `patches/ampere-v2.patch` | `kernels/sm86/` 분리 커널 중복 제거, `-DAMPERE_KERNELS_DIR` / `-DAMPERE_BRIDGE_DIR` CMake 훅, Lazy `mmproj`(`AMPERE_LAZY_MMPROJ`), Glimmer `EOM Guard`(`AMPERE_GLIMMER_EOM_GUARD`), 씽킹 전용 루프·코드블록 차단기(`AMPERE_THINKING_LOOP_TOKENS=256`, `AMPERE_THINKING_MAX_CODEBLOCKS=8`), Rank-1 LoRA `W4A8` 프리필 퓨전(`u4`/`smallops`), 프리필 env 라이브 `getenv()` 전환 |
 
 ---
 
@@ -214,6 +215,8 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `AMPERE_PREFILL_MIN_N` | `64` | 타일링 프리필 GEMM 활성화 최소 토큰 수 `ncol` (디코드 `<= 32`는 `glimmer-turbo` 경로 유지) |
 | `AMPERE_LAZY_MMPROJ` | `1` *(설정 `lazy_mmproj`)* | 첫 멀티모달 요청 또는 `POST /api/mmproj/load` 호출 전까지 `mmproj` 초기화 지연 |
 | `AMPERE_GLIMMER_EOM_GUARD` | `1` *(설정 `eom_guard`)* | `to=self`/`to=commentary` 구간의 조기 `<|eot|>`를 `<|eom|>`으로 보정(요청당 최대 `AMPERE_GLIMMER_EOM_GUARD_MAX=6`회) |
+| `AMPERE_THINKING_LOOP_TOKENS` | `256` *(설정 `thinking_loop_tokens`)* | 씽킹 내부에서 단일 토큰 또는 2–64토큰 주기 패턴이 N토큰 연속 반복 시 강제 종료 후 답변 전환 (`0` = 끔, 본문 무간섭) |
+| `AMPERE_THINKING_MAX_CODEBLOCKS` | `8` *(설정 `thinking_max_codeblocks`)* | 씽킹 내부에서 펜스 코드블록(` ``` `)이 N개 완료 시 강제 종료 후 답변 전환 (`0` = 끔, 본문 무간섭) |
 | `LLAMA_ARG_BATCH` / `LLAMA_ARG_UBATCH` | `2048` / `1024` | 논리 배치 / 물리 마이크로배치 크기 |
 | `CTX` | `262144` | 컨텍스트 길이 (`q8_0` KV 캐시) |
 | `SPEC_TREE_N` / `SPEC_TREE_GROW` | `32` / `0.01,0.25,0.5` | DFlash-2 적응형 투기적 드래프트 트리 크기 및 확장 임계값 |

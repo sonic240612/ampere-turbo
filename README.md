@@ -41,6 +41,7 @@ Ampere Turbo v2 is promoted as the default engine on `main` (v1 is archived at t
 - **Fused Rank-1 LoRA `W4A8` prefill:** Fuses rank-1 `lora_a`/`lora_b` directly into `ampere_prefill_mul_mat`, `smallops_attn_combine_u4`, and `iq3u4_q4u_prefill_kernel`, eliminating the fallback penalty on LoRA-adapted models.
 - **Lazy `mmproj` vision loading:** Defers `mmproj` until the first multimodal request (or `POST /api/mmproj/load`), saving **~3.9 GiB VRAM** on text-only runs and reclaiming **~3.5 GiB** on `POST /api/mmproj/unload`.
 - **Glimmer `EOM Guard`:** Guards `to=self` / `to=commentary` messages against premature `<|eot|>` termination (rewriting to `<|eom|>` up to 6 times per request).
+- **Thinking Loop & Codeblock Guard:** Monitors only the thinking block (`REASONING_BUDGET_COUNTING`) and forces a UTF-8-safe close when a single token or 2–64-token cycle repeats for `thinking_loop_tokens` (default `256`) or when `thinking_max_codeblocks` (default `8`) fenced code blocks complete. Final answer text is never modified.
 - **First-class profiles & CLI:** `build-v2.bat` (build + strict spill audit + Rust release), `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, and `ampere-turbo bench`.
 
 ---
@@ -111,7 +112,7 @@ All engine modifications live in `patches/` and apply cleanly on top of pinned `
 | 7 | `patches/iq3-u4.patch` | 11-mode `GSQ-RCO-IQ3_XXS` engine v2+ (decode kernels, per-256 in-register INT8 scale folding, LDC-free FP32 reciprocal ALU, `Q80_U4`, `IQ4X_U4` shortlist, `smallops` fusion) plus 1-shot `IQ3_U4 -> Q4_U` (136 B/256) pool scratch unpack and unified 568 TOPS `m16n8k64.s4` prefill GEMM with fused SwiGLU (`AMPERE_IQ3_PREFILL_BITS=4\|8\|0`, default `4`) |
 | 8 | `patches/ampere-longctx.patch` | `NoPE + SWA` dynamic Block-KV cache reassembly (`AMPERE_BLOCK_KV=1`) and `O(1)` near-sparse global attention inside `smallops` (`AMPERE_SPARSE_DECODE=160`, `AMPERE_SPARSE_PREFILL=0`) |
 | 9 | `patches/ampere-prefill-v2.patch` | 2-stage `cp.async.cg.L2::128B` `ampere_prefill_mul_mat` pipeline, `smallops` prefill activation fusion (`AMPERE_PREFILL_SO_FUSE=1`), spill-free `W=8` exact `-INFINITY` mask-skipping FlashAttention (`GLIMMER_ATTN_W8=1`), and wave-quantization chunking (`AMPERE_ATTN_WAVE_CHUNKS=1`) |
-| 10 | `patches/ampere-v2.patch` | Deduplicates extracted `kernels/sm86/` sources, adds `-DAMPERE_KERNELS_DIR` and `-DAMPERE_BRIDGE_DIR` CMake hooks, implements Lazy `mmproj` (`AMPERE_LAZY_MMPROJ`) and Glimmer `EOM Guard` (`AMPERE_GLIMMER_EOM_GUARD`), fuses Rank-1 LoRA into `W4A8` prefill (`u4`/`smallops`), and switches prefill env lookups to live `getenv()` |
+| 10 | `patches/ampere-v2.patch` | Deduplicates extracted `kernels/sm86/` sources, adds `-DAMPERE_KERNELS_DIR` and `-DAMPERE_BRIDGE_DIR` CMake hooks, implements Lazy `mmproj` (`AMPERE_LAZY_MMPROJ`), Glimmer `EOM Guard` (`AMPERE_GLIMMER_EOM_GUARD`), thinking-only loop & codeblock breakers (`AMPERE_THINKING_LOOP_TOKENS=256`, `AMPERE_THINKING_MAX_CODEBLOCKS=8`), fuses Rank-1 LoRA into `W4A8` prefill (`u4`/`smallops`), and switches prefill env lookups to live `getenv()` |
 
 ---
 
@@ -214,6 +215,8 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `AMPERE_PREFILL_MIN_N` | `64` | Minimum token batch `ncol` to trigger tiled prefill GEMM (decode `<= 32` stays on `glimmer-turbo`) |
 | `AMPERE_LAZY_MMPROJ` | `1` *(config `lazy_mmproj`)* | Defer `mmproj` initialization until the first multimodal request or `POST /api/mmproj/load` |
 | `AMPERE_GLIMMER_EOM_GUARD` | `1` *(config `eom_guard`)* | Rewrite premature `<|eot|>` to `<|eom|>` inside `to=self`/`to=commentary` (up to `AMPERE_GLIMMER_EOM_GUARD_MAX=6` times per request) |
+| `AMPERE_THINKING_LOOP_TOKENS` | `256` *(config `thinking_loop_tokens`)* | End thinking early when 1 token or a 2–64-token cycle repeats continuously across N tokens inside thinking (`0` = off; answers are never watched) |
+| `AMPERE_THINKING_MAX_CODEBLOCKS` | `8` *(config `thinking_max_codeblocks`)* | End thinking early once N fenced markdown code blocks (` ``` `) complete inside thinking (`0` = off; answers are never watched) |
 | `LLAMA_ARG_BATCH` / `LLAMA_ARG_UBATCH` | `2048` / `1024` | Logical batch / physical micro-batch sizes |
 | `CTX` | `262144` | Context window length (`q8_0` KV cache) |
 | `SPEC_TREE_N` / `SPEC_TREE_GROW` | `32` / `0.01,0.25,0.5` | DFlash-2 adaptive speculative draft tree size and growth thresholds |

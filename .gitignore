@@ -30,6 +30,8 @@ build-*/
 bench_ampere_turbo.py
 make_bench.py
 run-dashboard-tailscale.bat
+run-v2*-tailscale.bat
+*-tailscale.bat
 
 # Python & virtual environments
 __pycache__/

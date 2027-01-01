@@ -30,7 +30,9 @@
       "eom_guard": true,
       "temp": 1.0,
       "top_p": 0.95,
-      "top_k": 64
+      "top_k": 64,
+      "thinking_loop_tokens": 256,
+      "thinking_max_codeblocks": 8
     },
     {
       "id": "muse-glimmer-1.5-ampere-turbo",
@@ -56,7 +58,9 @@
       "eom_guard": true,
       "temp": 1.0,
       "top_p": 0.95,
-      "top_k": 64
+      "top_k": 64,
+      "thinking_loop_tokens": 256,
+      "thinking_max_codeblocks": 8
     },
     {
       "id": "muse-glimmer-1.5-ampere-turbo-iq3-xxs",
@@ -82,7 +86,9 @@
       "eom_guard": true,
       "temp": 1.0,
       "top_p": 0.95,
-      "top_k": 64
+      "top_k": 64,
+      "thinking_loop_tokens": 256,
+      "thinking_max_codeblocks": 8
     }
   ]
 }

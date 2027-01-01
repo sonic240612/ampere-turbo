@@ -1,3 +1,392 @@
+diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
+index ac2cd261d..02d879da5 100644
+--- a/common/reasoning-budget.cpp
++++ b/common/reasoning-budget.cpp
+@@ -6,11 +6,15 @@
+ #include "log.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdint>
+ #include <string>
+ #include <vector>
+ 
++static std::atomic<uint64_t> g_thinking_guard_loop_triggers{0};
++static std::atomic<uint64_t> g_thinking_guard_codeblock_triggers{0};
++
+ struct token_matcher {
+     std::vector<llama_tokens> seqs;
+     common_aho_corasick ac;
+@@ -69,8 +73,133 @@ struct common_reasoning_budget_ctx {
+     size_t force_pos;         // next position in forced_tokens to force
+ 
+     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
++
++    // thinking-only loop & fenced-codeblock guard config/state (Ampere Turbo)
++    int32_t loop_tokens = 0;
++    int32_t max_codeblocks = 0;
++
++    llama_token last_tok = LLAMA_TOKEN_NULL;
++    int32_t repeat_run = 0;
++    std::vector<llama_token> recent_tokens;
++
++    bool    cb_line_non_ws = false;
++    int32_t cb_fence_bt = 0;
++    bool    cb_fence_closed_ws = false;
++    bool    cb_fence_only = true;
++    bool    cb_in_block = false;
++    int32_t cb_open_len = 0;
++    int32_t cb_completed = 0;
++
++    void reset_guard_tracking() {
++        last_tok = LLAMA_TOKEN_NULL;
++        repeat_run = 0;
++        recent_tokens.clear();
++        cb_line_non_ws = false;
++        cb_fence_bt = 0;
++        cb_fence_closed_ws = false;
++        cb_fence_only = true;
++        cb_in_block = false;
++        cb_open_len = 0;
++        cb_completed = 0;
++    }
+ };
+ 
++static bool rb_scan_codeblock_bytes(common_reasoning_budget_ctx * ctx, const char * data, size_t len) {
++    for (size_t i = 0; i < len; ++i) {
++        const char c = data[i];
++        if (c == '\r') {
++            continue;
++        }
++        if (c == '\n') {
++            if (!ctx->cb_in_block) {
++                if (ctx->cb_fence_bt >= 3) {
++                    ctx->cb_in_block = true;
++                    ctx->cb_open_len = ctx->cb_fence_bt;
++                }
++            } else {
++                if (ctx->cb_fence_bt >= ctx->cb_open_len && ctx->cb_fence_only) {
++                    ctx->cb_in_block = false;
++                    ctx->cb_open_len = 0;
++                    ctx->cb_completed++;
++                }
++            }
++            ctx->cb_line_non_ws = false;
++            ctx->cb_fence_bt = 0;
++            ctx->cb_fence_closed_ws = false;
++            ctx->cb_fence_only = true;
++            continue;
++        }
++        if (c == ' ' || c == '\t') {
++            if (ctx->cb_fence_bt > 0) {
++                ctx->cb_fence_closed_ws = true;
++            } else if (ctx->cb_line_non_ws) {
++                ctx->cb_fence_only = false;
++            }
++            continue;
++        }
++        if (c == '`') {
++            if (!ctx->cb_line_non_ws && !ctx->cb_fence_closed_ws && ctx->cb_fence_only) {
++                ctx->cb_fence_bt++;
++            } else {
++                ctx->cb_line_non_ws = true;
++                ctx->cb_fence_only = false;
++            }
++            continue;
++        }
++        ctx->cb_line_non_ws = true;
++        ctx->cb_fence_only = false;
++    }
++    return ctx->max_codeblocks > 0 && ctx->cb_completed >= ctx->max_codeblocks;
++}
++
++static int32_t rb_detect_periodic_loop(common_reasoning_budget_ctx * ctx, llama_token token) {
++    if (ctx->loop_tokens <= 0) {
++        return 0;
++    }
++    if (token == ctx->last_tok) {
++        ctx->repeat_run++;
++    } else {
++        ctx->last_tok = token;
++        ctx->repeat_run = 1;
++    }
++    if (ctx->repeat_run >= ctx->loop_tokens) {
++        return 1;
++    }
++
++    ctx->recent_tokens.push_back(token);
++    const size_t max_keep = (size_t) std::max(ctx->loop_tokens, 64) + 64;
++    if (ctx->recent_tokens.size() > max_keep * 2) {
++        ctx->recent_tokens.erase(
++            ctx->recent_tokens.begin(),
++            ctx->recent_tokens.begin() + (ptrdiff_t) max_keep);
++    }
++
++    const size_t n = ctx->recent_tokens.size();
++    const size_t win = (size_t) ctx->loop_tokens;
++    if (n < win + 2) {
++        return 0;
++    }
++    for (int32_t p = 2; p <= 64; ++p) {
++        if (ctx->loop_tokens < 2 * p || n < win + (size_t) p) {
++            continue;
++        }
++        if (ctx->recent_tokens[n - 1] != ctx->recent_tokens[n - 1 - (size_t) p]) {
++            continue;
++        }
++        bool match = true;
++        for (size_t i = n - win; i < n; ++i) {
++            if (ctx->recent_tokens[i] != ctx->recent_tokens[i - (size_t) p]) {
++                match = false;
++                break;
++            }
++        }
++        if (match) {
++            return p;
++        }
++    }
++    return 0;
++}
++
+ static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
+     return "reasoning-budget";
+ }
+@@ -84,6 +213,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+             if (ctx->start_matcher.advance(token) >= 0) {
+                 ctx->state = REASONING_BUDGET_COUNTING;
+                 ctx->remaining = ctx->budget;
++                ctx->reset_guard_tracking();
+                 COM_TRC("activated, budget=%d tokens\n", ctx->budget);
+ 
+                 if (ctx->remaining <= 0) {
+@@ -105,9 +235,10 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+                 break;
+             }
+ 
++            std::string piece;
+             bool utf8_complete = true;
+             if (ctx->vocab != nullptr) {
+-                const std::string piece = common_token_to_piece(ctx->vocab, token, false);
++                piece = common_token_to_piece(ctx->vocab, token, false);
+                 utf8_complete = common_utf8_is_complete(piece);
+             }
+ 
+@@ -131,6 +262,43 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+                         ctx->end_matcher.reset();
+                         COM_TRC("%s", "budget exhausted, waiting for UTF-8 completion\n");
+                     }
++                    break;
++                }
++
++                if (ctx->loop_tokens > 0) {
++                    const int32_t period = rb_detect_periodic_loop(ctx, token);
++                    if (period > 0) {
++                        g_thinking_guard_loop_triggers.fetch_add(1, std::memory_order_relaxed);
++                        LOG_WRN("[ampere-thinking-guard] triggered (reason=%s, period=%d, limit=%d) -> closing thinking block\n",
++                                period == 1 ? "single-token-loop" : "periodic-loop",
++                                period,
++                                ctx->loop_tokens);
++                        if (utf8_complete) {
++                            ctx->state = REASONING_BUDGET_FORCING;
++                        } else {
++                            ctx->state = REASONING_BUDGET_WAITING_UTF8;
++                        }
++                        ctx->force_pos = 0;
++                        ctx->end_matcher.reset();
++                        break;
++                    }
++                }
++
++                if (ctx->max_codeblocks > 0 && ctx->vocab != nullptr && !piece.empty()) {
++                    if (rb_scan_codeblock_bytes(ctx, piece.data(), piece.size())) {
++                        g_thinking_guard_codeblock_triggers.fetch_add(1, std::memory_order_relaxed);
++                        LOG_WRN("[ampere-thinking-guard] triggered (reason=codeblocks, completed=%d, limit=%d) -> closing thinking block\n",
++                                ctx->cb_completed,
++                                ctx->max_codeblocks);
++                        if (utf8_complete) {
++                            ctx->state = REASONING_BUDGET_FORCING;
++                        } else {
++                            ctx->state = REASONING_BUDGET_WAITING_UTF8;
++                        }
++                        ctx->force_pos = 0;
++                        ctx->end_matcher.reset();
++                        break;
++                    }
+                 }
+             }
+             break;
+@@ -156,6 +324,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+                 ctx->remaining = ctx->budget;
+                 ctx->end_matcher.reset();
+                 ctx->end_match = -1;
++                ctx->reset_guard_tracking();
+                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
+ 
+                 if (ctx->remaining <= 0) {
+@@ -198,6 +367,7 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
+     ctx->end_matcher.reset();
+     ctx->force_pos = 0;
+     ctx->end_match = -1;
++    ctx->reset_guard_tracking();
+ }
+ 
+ static struct llama_sampler * common_reasoning_budget_init_state(
+@@ -247,13 +417,18 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+         initial_state = REASONING_BUDGET_FORCING;
+     }
+ 
++    llama_tokens effective_forced = forced_tokens;
++    if (effective_forced.empty() && !end_seqs.empty()) {
++        effective_forced = end_seqs.front();
++    }
++
+     return llama_sampler_init(
+         /* .iface = */ &common_reasoning_budget_i,
+         /* .ctx   = */ new common_reasoning_budget_ctx {
+             /* .vocab         = */ vocab,
+             /* .start_matcher = */ token_matcher(start_seqs),
+             /* .end_matcher   = */ token_matcher(end_seqs),
+-            /* .forced_tokens = */ forced_tokens,
++            /* .forced_tokens = */ std::move(effective_forced),
+             /* .budget        = */ budget,
+             /* .remaining     = */ budget,
+             /* .state         = */ initial_state,
+@@ -313,3 +488,52 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
+ 
+     return true;
+ }
++
++void common_reasoning_budget_set_loop_guard(
++        struct llama_sampler * smpl,
++        int32_t                loop_tokens,
++        int32_t                max_codeblocks) {
++    if (!smpl) {
++        return;
++    }
++    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
++    ctx->loop_tokens = loop_tokens > 0 ? loop_tokens : 0;
++    ctx->max_codeblocks = max_codeblocks > 0 ? max_codeblocks : 0;
++}
++
++void common_reasoning_budget_get_guard_stats(
++        uint64_t * out_loop_triggers,
++        uint64_t * out_codeblock_triggers) {
++    if (out_loop_triggers) {
++        *out_loop_triggers = g_thinking_guard_loop_triggers.load(std::memory_order_relaxed);
++    }
++    if (out_codeblock_triggers) {
++        *out_codeblock_triggers = g_thinking_guard_codeblock_triggers.load(std::memory_order_relaxed);
++    }
++}
++
++void common_reasoning_budget_reset_guard_stats(void) {
++    g_thinking_guard_loop_triggers.store(0, std::memory_order_relaxed);
++    g_thinking_guard_codeblock_triggers.store(0, std::memory_order_relaxed);
++}
++
++bool common_reasoning_budget_feed_codeblock_piece(
++        struct llama_sampler * smpl,
++        const char           * data,
++        size_t                 len) {
++    if (!smpl || !data || len == 0) {
++        return false;
++    }
++    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
++    if (ctx->state != REASONING_BUDGET_COUNTING) {
++        return false;
++    }
++    if (rb_scan_codeblock_bytes(ctx, data, len)) {
++        g_thinking_guard_codeblock_triggers.fetch_add(1, std::memory_order_relaxed);
++        ctx->state = REASONING_BUDGET_FORCING;
++        ctx->force_pos = 0;
++        ctx->end_matcher.reset();
++        return true;
++    }
++    return false;
++}
+diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
+index 1b89a04c4..46dd553bc 100644
+--- a/common/reasoning-budget.h
++++ b/common/reasoning-budget.h
+@@ -50,3 +50,28 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
+ // Manually transition the reasoning budget sampler into the FORCING state.
+ // Returns true if the transition occurred.
+ bool common_reasoning_budget_force(struct llama_sampler * smpl);
++
++// Configure thinking-only loop and fenced-codeblock breakers on a reasoning budget sampler.
++// loop_tokens > 0: triggers when 1 token repeats loop_tokens times consecutively OR when a
++//                  2..64-token periodic cycle repeats continuously across loop_tokens tokens
++//                  inside the thinking block.
++// max_codeblocks > 0: triggers when max_codeblocks fenced markdown code blocks (```...```)
++//                     complete inside the thinking block.
++void common_reasoning_budget_set_loop_guard(
++        struct llama_sampler * smpl,
++        int32_t                loop_tokens,
++        int32_t                max_codeblocks);
++
++// Process-wide trigger counters for thinking loop and codeblock guards.
++void common_reasoning_budget_get_guard_stats(
++        uint64_t * out_loop_triggers,
++        uint64_t * out_codeblock_triggers);
++
++void common_reasoning_budget_reset_guard_stats(void);
++
++// Feed raw token text into the codeblock fence tracker (used by unit tests with nullptr vocab).
++// Returns true if the completed codeblock count reached max_codeblocks.
++bool common_reasoning_budget_feed_codeblock_piece(
++        struct llama_sampler * smpl,
++        const char           * data,
++        size_t                 len);
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 769f51408..fe7b2a962 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -13,6 +13,7 @@
+ #include <cctype>
+ #include <climits>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <random>
+ #include <unordered_map>
+@@ -383,14 +384,34 @@ struct common_sampler * common_sampler_init(
+         }
+     }
+ 
+-    // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
+-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
++    // reasoning budget sampler (also armed when thinking loop/codeblock guard is active)
++    auto ampere_env_nonneg_int = [](const char * name, int32_t fallback) -> int32_t {
++        const char * s = std::getenv(name);
++        if (!s || !*s) {
++            return fallback;
++        }
++        char * endp = nullptr;
++        long v = std::strtol(s, &endp, 10);
++        if (endp == s) {
++            return fallback;
++        }
++        return v > 0 ? (int32_t) v : 0;
++    };
++    const int32_t thinking_loop_tokens    = ampere_env_nonneg_int("AMPERE_THINKING_LOOP_TOKENS", 256);
++    const int32_t thinking_max_codeblocks = ampere_env_nonneg_int("AMPERE_THINKING_MAX_CODEBLOCKS", 8);
++    const bool    thinking_guard_active   = (thinking_loop_tokens > 0 || thinking_max_codeblocks > 0);
++
++    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() &&
++        (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || thinking_guard_active)) {
+         rbudget = common_reasoning_budget_init(
+             vocab,
+             {params.reasoning_budget_start},
+             params.reasoning_budget_end,
+             params.reasoning_budget_forced,
+             params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
++        if (thinking_guard_active) {
++            common_reasoning_budget_set_loop_guard(rbudget, thinking_loop_tokens, thinking_max_codeblocks);
++        }
+ 
+         for (const auto & token : prefill_tokens) {
+             llama_sampler_accept(rbudget, token);
 diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
 index 00d115619..30966df1e 100644
 --- a/ggml/src/ggml-cuda/CMakeLists.txt
@@ -5918,6 +6307,114 @@ index 7c6e6958c..197eb5757 100644
          const int p = ggml_cuda_u4_prefill_planes();
          if (p == 1) {
              ampere_prefill_run<1>(ctx, plan);
+diff --git a/tests/test-reasoning-budget.cpp b/tests/test-reasoning-budget.cpp
+index a50a10824..3f7742048 100644
+--- a/tests/test-reasoning-budget.cpp
++++ b/tests/test-reasoning-budget.cpp
+@@ -512,7 +512,102 @@ int main(void) {
+     test_reasoning_budget_force_manual();
+     test_reasoning_budget_end_match();
+ 
+-    printf("OK (12 tests passed)\n");
++    // Ampere Turbo thinking-only loop & codeblock guard tests
++    {
++        const std::vector<llama_token> start = {100};
++        const std::vector<llama_token> end = {101};
++        const std::vector<llama_token> forced = {102, 101};
++
++        // 1. Single-token consecutive loop inside thinking triggers FORCING
++        common_reasoning_budget_reset_guard_stats();
++        {
++            auto * smpl = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 1000, REASONING_BUDGET_IDLE);
++            common_reasoning_budget_set_loop_guard(smpl, 8, 0);
++            llama_sampler_accept(smpl, 100);
++            for (int i = 0; i < 7; ++i) {
++                llama_sampler_accept(smpl, 42);
++                GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING);
++            }
++            llama_sampler_accept(smpl, 42);
++            GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_FORCING);
++            GGML_ASSERT(get_forced_token(smpl, 102) == 102);
++            uint64_t lt = 0, ct = 0;
++            common_reasoning_budget_get_guard_stats(&lt, &ct);
++            GGML_ASSERT(lt == 1 && ct == 0);
++            llama_sampler_free(smpl);
++        }
++
++        // 2. Periodic multi-token cycle (period=4 repeated across >=16 tokens) triggers FORCING
++        common_reasoning_budget_reset_guard_stats();
++        {
++            auto * smpl = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 1000, REASONING_BUDGET_IDLE);
++            common_reasoning_budget_set_loop_guard(smpl, 16, 0);
++            llama_sampler_accept(smpl, 100);
++            const llama_token cyc[4] = {10, 20, 30, 40};
++            llama_sampler_accept(smpl, 99);
++            for (int i = 0; i < 20 && common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_COUNTING; ++i) {
++                llama_sampler_accept(smpl, cyc[i % 4]);
++            }
++            GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_FORCING);
++            uint64_t lt = 0, ct = 0;
++            common_reasoning_budget_get_guard_stats(&lt, &ct);
++            GGML_ASSERT(lt == 1 && ct == 0);
++            llama_sampler_free(smpl);
++        }
++
++        // 3. Answer tokens outside thinking (DONE) never trigger
++        common_reasoning_budget_reset_guard_stats();
++        {
++            auto * smpl = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 1000, REASONING_BUDGET_IDLE);
++            common_reasoning_budget_set_loop_guard(smpl, 4, 2);
++            llama_sampler_accept(smpl, 100);
++            llama_sampler_accept(smpl, 101); // natural end -> DONE
++            for (int i = 0; i < 32; ++i) {
++                llama_sampler_accept(smpl, 77);
++            }
++            GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_DONE);
++            uint64_t lt = 0, ct = 0;
++            common_reasoning_budget_get_guard_stats(&lt, &ct);
++            GGML_ASSERT(lt == 0 && ct == 0);
++            llama_sampler_free(smpl);
++        }
++
++        // 4. Inline backticks and unclosed fences do NOT trigger; 2 completed fences DO trigger
++        common_reasoning_budget_reset_guard_stats();
++        {
++            auto * smpl = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 1000, REASONING_BUDGET_IDLE);
++            common_reasoning_budget_set_loop_guard(smpl, 0, 2);
++            llama_sampler_accept(smpl, 100);
++            const std::string inline_bt = "Check `a = 1` and ```inline``` here.\n";
++            GGML_ASSERT(!common_reasoning_budget_feed_codeblock_piece(smpl, inline_bt.data(), inline_bt.size()));
++            const std::string cb1 = "```python\nx = 1\n```\n";
++            GGML_ASSERT(!common_reasoning_budget_feed_codeblock_piece(smpl, cb1.data(), cb1.size()));
++            const std::string open_only = "```python\ny = 2\n";
++            GGML_ASSERT(!common_reasoning_budget_feed_codeblock_piece(smpl, open_only.data(), open_only.size()));
++            const std::string close_cb2 = "```\n";
++            GGML_ASSERT(common_reasoning_budget_feed_codeblock_piece(smpl, close_cb2.data(), close_cb2.size()));
++            GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_FORCING);
++            uint64_t lt = 0, ct = 0;
++            common_reasoning_budget_get_guard_stats(&lt, &ct);
++            GGML_ASSERT(lt == 0 && ct == 1);
++            llama_sampler_free(smpl);
++        }
++
++        // 5. Empty forced_tokens falls back to end_seqs.front()
++        {
++            auto * smpl = common_reasoning_budget_init(nullptr, {start}, {end}, {}, 1000, REASONING_BUDGET_IDLE);
++            common_reasoning_budget_set_loop_guard(smpl, 3, 0);
++            llama_sampler_accept(smpl, 100);
++            llama_sampler_accept(smpl, 5);
++            llama_sampler_accept(smpl, 5);
++            llama_sampler_accept(smpl, 5);
++            GGML_ASSERT(common_reasoning_budget_get_state(smpl) == REASONING_BUDGET_FORCING);
++            GGML_ASSERT(get_forced_token(smpl, 102) == 101);
++            llama_sampler_free(smpl);
++        }
++    }
++
++    printf("OK (17 tests passed)\n");
+ 
+     printf("Testing UTF-8 boundary detection... ");
+     test_utf8_boundary_detection();
 diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
 index 631ef6c3d..0ce4c2d3b 100644
 --- a/tools/server/CMakeLists.txt

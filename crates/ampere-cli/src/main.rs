@@ -424,8 +424,8 @@ async fn main() -> Result<()> {
             let root = config_root(&config);
             let cfg = AmpereConfig::load(&config)?;
             println!(
-                "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} {:<5} {:<5} {:<5}",
-                "ID", "FAMILY", "ARCH", "SIZE", "CTX", "KV", "PREF", "LAZY", "EOM"
+                "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} {:<5} {:<5} {:<5} {:<7}",
+                "ID", "FAMILY", "ARCH", "SIZE", "CTX", "KV", "PREF", "LAZY", "EOM", "GUARD"
             );
             for m in &cfg.models {
                 let mp = m.resolve_model_path(&root);
@@ -445,7 +445,7 @@ async fn main() -> Result<()> {
                     ("missing".into(), "missing".into(), "-".into())
                 };
                 println!(
-                    "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} W4A{:<2} {:<5} {:<5}",
+                    "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} W4A{:<2} {:<5} {:<5} {}/{}",
                     m.id,
                     family,
                     arch,
@@ -454,7 +454,9 @@ async fn main() -> Result<()> {
                     m.kv,
                     m.prefill_bits,
                     if m.lazy_mmproj { "yes" } else { "no" },
-                    if m.eom_guard { "yes" } else { "no" }
+                    if m.eom_guard { "yes" } else { "no" },
+                    m.thinking_loop_tokens,
+                    m.thinking_max_codeblocks
                 );
             }
             Ok(())

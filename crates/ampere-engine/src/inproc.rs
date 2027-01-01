@@ -35,6 +35,10 @@ struct InProcInner {
     mmproj_lazy: bool,
     eom_guard_enabled: bool,
     eom_guard_triggers: u64,
+    thinking_loop_tokens: u32,
+    thinking_max_codeblocks: u32,
+    thinking_loop_triggers: u64,
+    thinking_codeblock_triggers: u64,
 }
 
 pub struct InProcessBackend {
@@ -99,6 +103,10 @@ impl InProcessBackend {
             mmproj_lazy: false,
             eom_guard_enabled: false,
             eom_guard_triggers: 0,
+            thinking_loop_tokens: 0,
+            thinking_max_codeblocks: 0,
+            thinking_loop_triggers: 0,
+            thinking_codeblock_triggers: 0,
         }));
 
         let re_acc = Regex::new(r"(?i)drafted\s*=\s*(\d+).*?accepted\s*=\s*(\d+)").unwrap();
@@ -160,6 +168,7 @@ impl InProcessBackend {
                 };
                 let (mm_loaded, mm_lazy) = eng.mmproj_status();
                 let (eom_en, eom_trig) = eng.eom_guard_stats();
+                let (tg_loop, tg_cb, tg_loop_trig, tg_cb_trig) = eng.thinking_guard_stats();
                 let eng_slots = Arc::clone(&eng);
                 let slots_res = tokio::task::spawn_blocking(move || {
                     eng_slots.request_blocking("GET", "/slots", "", &[], &[])
@@ -171,6 +180,10 @@ impl InProcessBackend {
                 inner.mmproj_lazy = mm_lazy;
                 inner.eom_guard_enabled = eom_en;
                 inner.eom_guard_triggers = eom_trig;
+                inner.thinking_loop_tokens = tg_loop;
+                inner.thinking_max_codeblocks = tg_cb;
+                inner.thinking_loop_triggers = tg_loop_trig;
+                inner.thinking_codeblock_triggers = tg_cb_trig;
                 if let Ok(Ok((200, _, body))) = slots_res {
                     if let Ok(Value::Array(slots)) = serde_json::from_slice::<Value>(&body) {
                         inner.last_slots = slots;
@@ -212,6 +225,11 @@ impl EngineBackend for InProcessBackend {
             inner.mmproj_loaded = false;
             inner.mmproj_lazy = false;
             inner.eom_guard_enabled = false;
+            inner.eom_guard_triggers = 0;
+            inner.thinking_loop_tokens = 0;
+            inner.thinking_max_codeblocks = 0;
+            inner.thinking_loop_triggers = 0;
+            inner.thinking_codeblock_triggers = 0;
             inner.eom_guard_triggers = 0;
         }
         self.state_notify.notify_waiters();
@@ -278,6 +296,7 @@ impl EngineBackend for InProcessBackend {
 
         let (mm_loaded, mm_lazy) = eng.mmproj_status();
         let (eom_en, eom_trig) = eng.eom_guard_stats();
+        let (tg_loop, tg_cb, tg_loop_trig, tg_cb_trig) = eng.thinking_guard_stats();
 
         {
             let mut inner = self.inner.lock().unwrap();
@@ -290,6 +309,10 @@ impl EngineBackend for InProcessBackend {
             inner.mmproj_lazy = mm_lazy;
             inner.eom_guard_enabled = eom_en;
             inner.eom_guard_triggers = eom_trig;
+            inner.thinking_loop_tokens = tg_loop;
+            inner.thinking_max_codeblocks = tg_cb;
+            inner.thinking_loop_triggers = tg_loop_trig;
+            inner.thinking_codeblock_triggers = tg_cb_trig;
             inner
                 .model_status
                 .insert(model_id.to_string(), ModelStatus::loaded());
@@ -297,7 +320,7 @@ impl EngineBackend for InProcessBackend {
         self.logs.add(
             "srv",
             &format!(
-                "Engine ready (in-process): {model_id} [mmproj loaded={mm_loaded} lazy={mm_lazy}, eom_guard={eom_en}]"
+                "Engine ready (in-process): {model_id} [mmproj loaded={mm_loaded} lazy={mm_lazy}, eom_guard={eom_en}, thinking_guard={tg_loop}/{tg_cb}]"
             ),
             None,
         );
@@ -314,6 +337,11 @@ impl EngineBackend for InProcessBackend {
             inner.mmproj_loaded = false;
             inner.mmproj_lazy = false;
             inner.eom_guard_enabled = false;
+            inner.eom_guard_triggers = 0;
+            inner.thinking_loop_tokens = 0;
+            inner.thinking_max_codeblocks = 0;
+            inner.thinking_loop_triggers = 0;
+            inner.thinking_codeblock_triggers = 0;
             inner.last_slots.clear();
             for v in inner.model_status.values_mut() {
                 *v = ModelStatus::unloaded();
@@ -352,6 +380,10 @@ impl EngineBackend for InProcessBackend {
             mmproj_lazy: inner.mmproj_lazy,
             eom_guard_enabled: inner.eom_guard_enabled,
             eom_guard_triggers: inner.eom_guard_triggers,
+            thinking_loop_tokens: inner.thinking_loop_tokens,
+            thinking_max_codeblocks: inner.thinking_max_codeblocks,
+            thinking_loop_triggers: inner.thinking_loop_triggers,
+            thinking_codeblock_triggers: inner.thinking_codeblock_triggers,
         }
     }
 
