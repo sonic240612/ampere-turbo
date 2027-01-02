@@ -629,3 +629,47 @@ Re-benchmark the current `ampere-turbo.exe` (`inproc`, `u4_verify16_kernel`, `SP
 - Regenerated `assets/bench-overview.png` (`3294x2371`), `assets/bench-rankings.png` (`3294x2435`), and added `assets/bench-lora-sparse.png` (`3294x2400`) via `build_charts.py` (all visually verified, `IQ3_XXS` removed, Basalt card badge fixed).
 - Updated `README.md` and `README_ko.md` with new tables, charts, `LoRA ON/OFF` breakdown, and `AMPERE_SPARSE_PREFILL=64` scaling table (`IQ3_XXS` removed from benchmark tables and summaries).
 - Changes remain local (not committed or pushed).
+
+---
+
+## Option A Batch Launcher Cleanup (`v1` `.bat` Removed, `run-v2.bat` Added)
+
+### Changes
+- Removed legacy v1 batch launchers (archived at Git tag `v1.0`): `run-dashboard.bat`, `run-dashboard-lazy.bat`, `run.bat`, and local untracked `run-dashboard-tailscale.bat`.
+- Added `run-v2.bat` (CRLF, UTF-8 no BOM) launching `target\release\ampere-turbo.exe serve --config "%~dp0ampere_config.json" --backend auto %*`.
+- Kept `build-v2.bat`, `build-ninja.bat`, `run-v2-lazy.bat`, and local `run-v2*-tailscale.bat`.
+- Synchronized `README.md`, `README_ko.md` (also fixed stale `serve/server.py` video proxy reference and listed `assets/bench-lora-sparse.png`), and `AGENTS.md`.
+
+### Verification
+- Remaining `.bat` files: `build-ninja.bat`, `build-v2.bat`, `run-v2.bat`, `run-v2-lazy.bat`, `run-v2-lazy-tailscale.bat`, `run-v2-tailscale.bat`.
+- `cmd /c "C:\LLM\ampere-turbo\run-v2.bat --help"` exited cleanly with code `0` and forwarded `--help` to `ampere-turbo.exe serve`.
+- Zero stale references to `run-dashboard.bat`, `run-dashboard-lazy.bat`, or `run.bat` remain in `README.md`, `README_ko.md`, and `AGENTS.md`.
+- Changes remain local (not committed or pushed).
+
+---
+
+## Automatic Prefill/Sparse Variants & 0-ms In-Process Hot-Switch
+
+### Goal
+Allow selecting `W4A8` (default), `W4A4` (`-w4a4`), `W4A8 + SP64` (`-sp64`), and `W4A4 + SP64` (`-w4a4-sp64`) per Muse-Glimmer model with 0-ms in-process switching (no 15 GB reload) while leaving Pi Agent config untouched (base model ID requests preserve whichever variant is currently active).
+
+### Changes
+- **`kernels/sm86/ampere-sparse-attn.cu`**: Updated `get_cfg()` to read `AMPERE_SPARSE_DECODE`, `AMPERE_SPARSE_PREFILL`, and `AMPERE_SPARSE_MIN_KV` live on every call (logging only when values change).
+- **`crates/ampere-core/src/config.rs`**: Added `sparse_prefill` (`0`), `prefill_variants` (`false`), `sparse_prefill_variant` (`64`), `variant_of`, `AmpereConfig::expand_prefill_variants()`, `ModelConfig::same_physical_model()`, and unit test `expand_prefill_variants_and_same_physical_model`.
+- **`crates/ampere-engine/src/args.rs`**: Added `AMPERE_SPARSE_PREFILL` env propagation.
+- **`crates/ampere-engine/src/inproc.rs`**: Added 0-ms hot-switch path in `InProcessBackend::load_model()` when switching between entries sharing `same_physical_model()` (updates both `std::env::set_var` and `bridge.set_env` without unloading).
+- **`crates/ampere-server/src/routes.rs`**: Exposed `prefill_bits` and `sparse_prefill` on `/v1/status`; explicit variant requests auto hot-switch while base ID requests keep the active variant loaded.
+- **`crates/ampere-cli/src/main.rs`**: Updated `models` table `PREF` column to show `W4A{bits}` / `W4A{bits}+sp{N}`.
+- **`ampere_config.json`** (local gitignored, UTF-8 no BOM) & **`ampere_config.example.json`**: Enabled `"prefill_variants": true` on Muse-Glimmer models (`loyal-6gb-chips-q8` unchanged).
+
+### Verification
+- `build-v2.bat`: exit `0`; `audit-ptxas.ps1 -Strict`: **381/381** `sm_86` kernels, `0 B` STACK/LOCAL spill; Rust release compiled with 0 warnings.
+- `cargo test --workspace`: **12/12 PASS**.
+- `ampere-turbo.exe models --config ampere_config.json`: 9 entries (`loyal-6gb-chips-q8` + 4 `ud-q4` variants + 4 `int4` variants with `-w4a4`, `-sp64`, `-w4a4-sp64`).
+- Live E2E (`ampere-turbo.exe serve`, port `18088`, `muse-glimmer-1.5-int4`):
+  - Boot (`13.9 s`): `muse-glimmer-1.5-int4` (`bits=8, sp=0`), `[AMPERE-SPARSE] decode_topk=160, prefill_topk=0, min_kv=24576`.
+  - `POST /v1/load` -> `muse-glimmer-1.5-int4-sp64`: **28.9 ms** hot-switch, log printed `[AMPERE-SPARSE] decode_topk=160, prefill_topk=64, min_kv=24576`.
+  - 28.7K request sent with base `"model": "muse-glimmer-1.5-int4"`: stayed on `muse-glimmer-1.5-int4-sp64`, dispatched `FIRST DISPATCH (prefill): n_rows=2048 n_kv=25088 topk=64`, returned `'OK'` (`1,567.3 t/s`).
+  - `POST /v1/load` -> `muse-glimmer-1.5-int4-w4a4-sp64`: **10.9 ms** hot-switch, 4K prefill returned `'OK'` at **`2,335.3 t/s`**.
+  - Explicit API call with `"model": "muse-glimmer-1.5-int4-w4a4"`: auto hot-switched to `bits=4, sp=0`, log printed `prefill_topk=0`, returned `'YES'`.
+- Changes remain local (not committed or pushed).

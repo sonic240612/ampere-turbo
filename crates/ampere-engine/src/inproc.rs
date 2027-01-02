@@ -206,6 +206,60 @@ impl EngineBackend for InProcessBackend {
             bail!("Model file not found: {}", model_path.display());
         }
 
+        // Fast 0-ms hot-switch when switching prefill/sparse variants of the same physical model.
+        let hot_switch = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.ready && inner.engine.is_some() {
+                if inner.current_model_id == model_id {
+                    Some((inner.current_model_id.clone(), true))
+                } else if self
+                    .cfg
+                    .find_model(&inner.current_model_id)
+                    .is_some_and(|cur| cur.same_physical_model(&m, &self.root))
+                {
+                    let old_id = inner.current_model_id.clone();
+                    let env_updates = [
+                        ("AMPERE_PREFILL_BITS", m.prefill_bits.to_string()),
+                        ("AMPERE_IQ3_PREFILL_BITS", m.prefill_bits.to_string()),
+                        ("AMPERE_PREFILL_MIN_N", m.prefill_min_n.to_string()),
+                        ("AMPERE_IQ3_PREFILL_MIN_N", m.prefill_min_n.to_string()),
+                        ("AMPERE_SPARSE_PREFILL", m.sparse_prefill.to_string()),
+                    ];
+                    for (k, v) in &env_updates {
+                        std::env::set_var(k, v);
+                        let _ = self.bridge.set_env(k, v);
+                    }
+                    inner.current_model_id = model_id.to_string();
+                    for (k, v) in inner.model_status.iter_mut() {
+                        *v = if k == model_id {
+                            ModelStatus::loaded()
+                        } else {
+                            ModelStatus::unloaded()
+                        };
+                    }
+                    Some((old_id, false))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((old_id, already)) = hot_switch {
+            if !already {
+                self.logs.add(
+                    "srv",
+                    &format!(
+                        "Hot-switched {old_id} -> {model_id} in-process (W4A{}, sparse_prefill={}, 0 ms, same physical model)",
+                        m.prefill_bits, m.sparse_prefill
+                    ),
+                    None,
+                );
+                self.state_notify.notify_waiters();
+            }
+            return Ok(());
+        }
+
         self.unload_model().await?;
 
         {
@@ -238,8 +292,9 @@ impl EngineBackend for InProcessBackend {
         self.logs.add(
             "srv",
             &format!(
-                "Loading {model_id} in-process (W4A{}, ctx={}, kv={}, video={}, lazy_mmproj={}, eom_guard={}{})",
+                "Loading {model_id} in-process (W4A{}, sparse_prefill={}, ctx={}, kv={}, video={}, lazy_mmproj={}, eom_guard={}{})",
                 m.prefill_bits,
+                m.sparse_prefill,
                 m.context,
                 m.kv,
                 built.video_flag,

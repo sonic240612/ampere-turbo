@@ -42,7 +42,7 @@ Ampere Turbo v2 is promoted as the default engine on `main` (v1 is archived at t
 - **Lazy `mmproj` vision loading:** Defers `mmproj` until the first multimodal request (or `POST /api/mmproj/load`), saving **~3.9 GiB VRAM** on text-only runs and reclaiming **~3.5 GiB** on `POST /api/mmproj/unload`.
 - **Glimmer `EOM Guard`:** Guards `to=self` / `to=commentary` messages against premature `<|eot|>` termination (rewriting to `<|eom|>` up to 6 times per request).
 - **Thinking Loop & Codeblock Guard:** Monitors only the thinking block (`REASONING_BUDGET_COUNTING`) and forces a UTF-8-safe close when a single token or 2–64-token cycle repeats for `thinking_loop_tokens` (default `256`) or when `thinking_max_codeblocks` (default `8`) fenced code blocks complete. Final answer text is never modified.
-- **First-class profiles & CLI:** `build-v2.bat` (build + strict spill audit + Rust release), `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, and `ampere-turbo bench`.
+- **First-class profiles & CLI:** `build-v2.bat` (build + strict spill audit + Rust release), `run-v2.bat`, `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, and `ampere-turbo bench`.
 
 ---
 
@@ -201,8 +201,9 @@ Place the GGUF model, DFlash-2 drafter, and optional vision projector (`mmproj`)
 Copy the example config and adjust file paths if your models live outside `models/`:
 ```cmd
 copy ampere_config.example.json ampere_config.json
-run-v2-lazy.bat
+run-v2.bat
 ```
+*(Or use `run-v2-lazy.bat` for on-demand model loading from the dashboard.)*
 Or run CLI diagnostics, model listing, benchmarks, and server modes directly:
 ```powershell
 .\target\release\ampere-turbo.exe doctor --config ampere_config.json
@@ -224,11 +225,11 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 | Launch Script / Command | Mode |
 | --- | --- |
+| `run-v2.bat` | Launches `ampere-turbo.exe serve --backend auto` (in-process FFI, auto-loads default model) |
 | `run-v2-lazy.bat` | Launches `ampere-turbo.exe serve --lazy --backend auto` (in-process FFI, on-demand model loading) |
 | `target\release\ampere-turbo.exe serve --config ampere_config.json --backend auto\|inproc\|proc` | Explicit backend selection (`auto` prefers in-process FFI and falls back to `llama-server.exe`) |
 | `target\release\ampere-turbo.exe doctor --config ampere_config.json` | Verifies NVML/GPU, `ampere-bridge.dll`, `kernels/sm86/`, FFmpeg, and GGUF metadata |
 | `target\release\ampere-turbo.exe bench --config ampere_config.json --model <id>` | Built-in prefill/decode benchmark runner |
-| `run-dashboard.bat` / `run-dashboard-lazy.bat` / `run.bat` | Legacy Python (`serve/server.py`) & direct `llama-server.exe` fallback launchers |
 
 **Key Dashboard Features:**
 - **Real-time Console:** Live Decode & Prefill `tok/s` sparklines, VRAM residency map, Slots / Stats / Hardware / Logs tabs, built-in Chat drawer, and cumulative token/session tracking.
@@ -259,12 +260,12 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `AMPERE_IQ3_PREFILL_MIN_N` | `64` | Minimum token batch `ncol` for `IQ3_XXS` tiled `s4` prefill |
 | `AMPERE_BLOCK_KV` | `1` | Dynamic `NoPE + SWA` Block-KV cache reassembly (`4,096`-token blocks, `8 GiB` host RAM LRU) |
 | `AMPERE_SPARSE_DECODE` | `160` | `O(1)` near-sparse global attention block budget during decode (`0` = dense) |
-| `AMPERE_SPARSE_PREFILL` | `0` | Opt-in `O(1)` near-sparse global attention block budget during prefill (e.g., `64`) |
+| `AMPERE_SPARSE_PREFILL` | `0` *(config `sparse_prefill`)* | Opt-in `O(1)` near-sparse global attention block budget during prefill (e.g., `64`). Read live in `ampere-sparse-attn.cu` for 0-ms in-process hot-switching |
+| `prefill_variants` *(config JSON)* | `false` | Auto-expands a model into 4 variants (`<id>`, `<id>-w4a4` / `-w4a8`, `<id>-sp64`, `<id>-w4a4-sp64` / `-w4a8-sp64`) sharing the same physical weights with 0-ms in-process hot-switching. Base ID requests (e.g., from Pi Agent) preserve whichever variant is currently loaded |
 | `AMPERE_SPARSE_MIN_KV` | `24576` | Minimum KV length before sparse attention activates (100% dense below threshold) |
 | `GLIMMER_ATTN_W8` | `1` | `W=8` FlashAttention scheduling for long-context & prefill (`n_rows >= 256`; set `0` to force `W=4`) |
 | `AMPERE_PREFILL_SO_FUSE` | `1` | Fuse prefill `RMSNorm -> u4_act` and `attn_combine -> u4_act` inside `smallops` (`0` = disable) |
 | `AMPERE_ATTN_WAVE_CHUNKS` | `1` | Wave-quantization chunking (`1–4` chunks, max `96 MiB` scratch) for dense prefill FlashAttention |
-| `MODELS` / `MMPROJ_DIR` | `./models` / `./mmproj` | Override model and vision projector directories for `run.bat` |
 | `VIDEO_FPS` | `2.0` | Target video frame sampling rate (`--video-fps`); accepts `video_url`, `input_video`, Anthropic `video`, and loopback local paths |
 | `LLAMA_ARG_VIDEO_FFMPEG_DIR` / `VIDEO_FFMPEG_DIR` | *(auto-detect)* | Directory containing both `ffmpeg` and `ffprobe` (automatically searched in `PATH` when unset) |
 
@@ -359,6 +360,7 @@ ampere-turbo/
 ├── assets/
 │   ├── bench-overview.png       # v2 vs Basalt-Ampere benchmark overview chart (245 W)
 │   ├── bench-rankings.png       # Ranked decode & prefill bar charts (245 W)
+│   ├── bench-lora-sparse.png    # LoRA ON vs OFF & AMPERE_SPARSE_PREFILL=64 chart (245 W)
 │   └── bench-iq3-longctx.png    # IQ3_XXS 568 TOPS prefill, sparse attn & Block-KV chart
 ├── patches/
 │   ├── glimmer-turbo.patch      # Q4_U INT4 Tensor Core decode + DFlash-2 + smallops
@@ -378,10 +380,8 @@ ampere-turbo/
 ├── versions.env                 # Pinned llama.cpp commit & model metadata
 ├── build-v2.bat                 # Full v2 build (C++/CUDA + strict spill audit + Rust release)
 ├── build-ninja.bat              # Windows CUDA sm_86 Ninja build script (llama-server + bridge)
-├── run-v2-lazy.bat              # Default v2 lazy-load launcher (ampere-turbo.exe --backend auto)
-├── run.bat                      # Legacy direct llama-server launcher
-├── run-dashboard.bat            # Legacy Python dashboard + auto-load launcher
-├── run-dashboard-lazy.bat       # Legacy Python dashboard lazy-load launcher
+├── run-v2.bat                   # Default v2 launcher (ampere-turbo.exe --backend auto)
+├── run-v2-lazy.bat              # v2 lazy-load launcher (ampere-turbo.exe --lazy --backend auto)
 ├── AGENTS.md                    # Engineering handoff & architecture notes
 ├── SUMMARY.md                   # Cumulative milestone & verification log
 ├── LICENSE                      # MIT License

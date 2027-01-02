@@ -149,12 +149,15 @@ async fn status_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let cur_cfg = st.cfg.find_model(&bsnap.current_model_id);
     Json(json!({
         "service": "ampere-turbo",
         "backend_mode": bsnap.backend_mode,
         "model": bsnap.current_model_id,
         "loaded": bsnap.ready,
         "loading": bsnap.loading,
+        "prefill_bits": cur_cfg.map(|m| m.prefill_bits),
+        "sparse_prefill": cur_cfg.map(|m| m.sparse_prefill),
         "mmproj": { "loaded": bsnap.mmproj_loaded, "lazy": bsnap.mmproj_lazy },
         "eom_guard": { "enabled": bsnap.eom_guard_enabled, "triggers": bsnap.eom_guard_triggers },
         "thinking_guard": {
@@ -488,7 +491,7 @@ async fn proxy_fallback_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let bsnap = st.backend.snapshot();
+    let mut bsnap = st.backend.snapshot();
     if !bsnap.ready {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -515,6 +518,30 @@ async fn proxy_fallback_handler(
     if is_inference && !out_body.is_empty() {
         if let Ok(mut req_obj) = serde_json::from_slice::<Value>(&out_body) {
             if req_obj.is_object() {
+                if let Some(req_model) = req_obj
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let (Some(cur_cfg), Some(req_cfg)) = (
+                        st.cfg.find_model(&bsnap.current_model_id),
+                        st.cfg.find_model(req_model),
+                    ) {
+                        if cur_cfg.same_physical_model(req_cfg, &st.root)
+                            && req_cfg.variant_of.is_some()
+                            && req_cfg.id != bsnap.current_model_id
+                        {
+                            if let Err(e) = st.backend.load_model(&req_cfg.id).await {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({ "error": { "message": format!("Variant switch failed: {e}") } })),
+                                )
+                                    .into_response();
+                            }
+                            bsnap = st.backend.snapshot();
+                        }
+                    }
+                }
                 let mut mutated = false;
                 let is_loopback = addr.ip().is_loopback();
                 match normalize_video_requests(&mut req_obj, is_loopback) {

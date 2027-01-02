@@ -31,18 +31,24 @@ struct ampere_sparse_cfg {
     bool initialized  = false;
 };
 
-static const ampere_sparse_cfg & get_cfg() {
-    static ampere_sparse_cfg cfg;
-    if (!cfg.initialized) {
-        const char * e_dec = getenv("AMPERE_SPARSE_DECODE");
-        const char * e_pre = getenv("AMPERE_SPARSE_PREFILL");
-        const char * e_min = getenv("AMPERE_SPARSE_MIN_KV");
-        cfg.decode_topk  = e_dec ? std::max(0, atoi(e_dec)) : 160;
-        cfg.prefill_topk = e_pre ? std::max(0, atoi(e_pre)) : 0;
-        cfg.min_kv       = e_min ? std::max(2048, atoi(e_min)) : 24576;
-        if (cfg.decode_topk > AS_MAX_BLOCKS)  cfg.decode_topk  = AS_MAX_BLOCKS;
-        if (cfg.prefill_topk > AS_MAX_BLOCKS) cfg.prefill_topk = AS_MAX_BLOCKS;
-        cfg.initialized = true;
+static ampere_sparse_cfg get_cfg() {
+    ampere_sparse_cfg cfg;
+    const char * e_dec = getenv("AMPERE_SPARSE_DECODE");
+    const char * e_pre = getenv("AMPERE_SPARSE_PREFILL");
+    const char * e_min = getenv("AMPERE_SPARSE_MIN_KV");
+    cfg.decode_topk  = (e_dec && e_dec[0] != '\0') ? std::max(0, atoi(e_dec)) : 160;
+    cfg.prefill_topk = (e_pre && e_pre[0] != '\0') ? std::max(0, atoi(e_pre)) : 0;
+    cfg.min_kv       = (e_min && e_min[0] != '\0') ? std::max(2048, atoi(e_min)) : 24576;
+    if (cfg.decode_topk > AS_MAX_BLOCKS)  cfg.decode_topk  = AS_MAX_BLOCKS;
+    if (cfg.prefill_topk > AS_MAX_BLOCKS) cfg.prefill_topk = AS_MAX_BLOCKS;
+    cfg.initialized = true;
+    static int last_dec = -1;
+    static int last_pre = -1;
+    static int last_min = -1;
+    if (cfg.decode_topk != last_dec || cfg.prefill_topk != last_pre || cfg.min_kv != last_min) {
+        last_dec = cfg.decode_topk;
+        last_pre = cfg.prefill_topk;
+        last_min = cfg.min_kv;
         if (cfg.decode_topk > 0 || cfg.prefill_topk > 0) {
             fprintf(stderr, "[AMPERE-SPARSE] decode_topk=%d, prefill_topk=%d, min_kv=%d\n",
                     cfg.decode_topk, cfg.prefill_topk, cfg.min_kv);
@@ -527,7 +533,7 @@ void ggml_cuda_ampere_sparse_prepare_smallops(
         int n_rows, int n_batches, float scale,
         ampere_sparse_plan & plan) {
     plan.active = false;
-    const auto & cfg = get_cfg();
+    const auto cfg = get_cfg();
     if (cfg.decode_topk <= 0 && cfg.prefill_topk <= 0) {
         return;
     }

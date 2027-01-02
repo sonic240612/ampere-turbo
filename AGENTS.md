@@ -16,7 +16,7 @@
   - Eliminated all 15 register spills in `kernels/sm86/iq3u4.cu` (`__launch_bounds__(..., 1)` on the 7 spilling kernel definitions); `audit-ptxas.ps1 -Strict` reports **379/379 kernels with 0 B STACK/LOCAL spill**.
   - Added `ModelFamily` / `RecommendedProfile` detection (`muse-glimmer`, `qwen4-moe`, `qwen-moe`, `dense`) and extra GGUF metadata parsing (`expert_used_count`, `head_count`, `head_count_kv`, `embedding_length`).
   - Added `lazy_mmproj`, `eom_guard`, `backend`, and `resolve_bridge_dll()` to `AmpereConfig` / `ModelConfig` (100% backward-compatible with Phase 1 configs).
-  - Added `ampere-turbo bench` CLI subcommand and upgraded `doctor` / `models` / `build-v2.bat` / `run-v2-lazy.bat`.
+  - Added `ampere-turbo bench` CLI subcommand and upgraded `doctor` / `models` / `build-v2.bat` / `run-v2.bat` / `run-v2-lazy.bat`.
 
 ## Repository Structure
 - `Cargo.toml` — Workspace manifest (`ampere-core`, `ampere-ffi`, `ampere-engine`, `ampere-server`, `ampere-cli`)
@@ -29,6 +29,7 @@
 - `crates/ampere-cli/` — Single binary `ampere-turbo.exe` (`serve`, `doctor`, `models`, `bench`)
 - `build-ninja.bat` — CMake/Ninja build for `llama-server.exe`, `ggml-cuda.dll` (`AMPERE_KERNELS_DIR`), and `ampere-bridge.dll` (`AMPERE_BRIDGE_DIR`)
 - `build-v2.bat` — Full v2 pipeline: `build-ninja.bat` -> `tools/audit-ptxas.ps1 -Strict` -> `cargo build --release -p ampere-cli`
+- `run-v2.bat` — Launches `ampere-turbo.exe serve --backend auto` (auto-loads default model)
 - `run-v2-lazy.bat` — Launches `ampere-turbo.exe serve --lazy --backend auto`
 - `patches/ampere-v2.patch` — 10th layer patch capturing v2 CMake hooks (`AMPERE_KERNELS_DIR`, `AMPERE_BRIDGE_DIR`), deduplication of extracted `kernels/sm86/` sources, Lazy `mmproj`, Glimmer `EOM Guard`, and Rank-1 LoRA `W4A8` prefill fusion
 - `llama.cpp/` — Pinned upstream submodule (`2fead039fe2fd66454700420662ccb7132ef6f09`) with the 10-patch stack (`glimmer-turbo.patch` through `ampere-v2.patch`)
@@ -45,6 +46,7 @@
 - Diagnostics: `.\target\release\ampere-turbo.exe doctor --config ampere_config.json`
 - Model summary: `.\target\release\ampere-turbo.exe models --config ampere_config.json`
 - Benchmark: `.\target\release\ampere-turbo.exe bench --config ampere_config.json --model <id> --prompt-tokens 2048 --gen-tokens 64 --runs 1 --backend inproc`
+- Server (auto-load): `.\target\release\ampere-turbo.exe serve --config ampere_config.json --backend auto` (or `.\run-v2.bat`)
 - Lazy server: `.\target\release\ampere-turbo.exe serve --config ampere_config.json --lazy --backend auto` (or `.\run-v2-lazy.bat`)
 
 ## Key Design Decisions
@@ -55,8 +57,13 @@
 ## Current Status & Remaining Work
 - Phase 1, Phase 2, Phase 3, Rank-1 LoRA `W4A8` prefill fusion, and the full 256K 6-config benchmark suite (`v2` vs. `Basalt-Ampere v0.12.0`) are complete and promoted to `main` (v1 archived at tag `v1.0`, remote/local `v2` branch removed after PR #1 merge).
 - `patches/ampere-v2.patch` (`380,416 B`, 23 files) verified cleanly over `2fead039fe2fd66454700420662ccb7132ef6f09` + 9 base patches (`FILES_COMPARED=80`, `MISMATCH=0`).
+- **Auto Prefill/Sparse Variants & 0-ms Hot-Switch (Complete):**
+  - `kernels/sm86/ampere-sparse-attn.cu`: `get_cfg()` reads `AMPERE_SPARSE_DECODE`, `AMPERE_SPARSE_PREFILL`, and `AMPERE_SPARSE_MIN_KV` live (logs on change).
+  - `crates/ampere-core/src/config.rs`: Added `sparse_prefill`, `prefill_variants`, `sparse_prefill_variant` (`64`), `variant_of`, `AmpereConfig::expand_prefill_variants()`, and `ModelConfig::same_physical_model()`.
+  - `crates/ampere-engine/src/{args,inproc}.rs`: Propagates `AMPERE_SPARSE_PREFILL` and performs 0-ms in-process hot-switch (no weight reload) when switching variants of the same physical model.
+  - `crates/ampere-server/src/routes.rs`: Exposes `prefill_bits` / `sparse_prefill` on `/v1/status`; explicit variant API calls auto hot-switch while base ID requests (e.g. Pi Agent) preserve the active variant.
 - `build-v2.bat`: exit 0 (`381/381` `sm_86` kernels at `0 B` STACK/LOCAL spill; all 14 `ampere_prefill*`, 2 `u4_verify16_kernel<2,4,true,false,false/true>`, and 32 `u4_mul_mat<P=2>` instantiations verified `STACK:0 LOCAL:0` via `cuobjdump`, `TOTAL=48 SPILLS=0`).
-- `cargo test --workspace`: 11/11 PASS (including real `ampere-bridge.dll` ABI v2 load test, real GGUF header parse, `accepts_large_4mib_request_body_without_413`, and `model_config_defaults_thinking_guards`).
+- `cargo test --workspace`: 12/12 PASS (including `expand_prefill_variants_and_same_physical_model`, real `ampere-bridge.dll` ABI v2 load test, real GGUF header parse, `accepts_large_4mib_request_body_without_413`, and `model_config_defaults_thinking_guards`).
 - `test-reasoning-budget.cpp`: 17/17 PASS.
 - Lossless speedup pass (RTX 3090, 245 W, `W4A8`, `SPEC_TREE_N=32`, LoRA ON):
   - Evaluated and rejected `cuBLAS`/`cuBLASLt` INT8 prefill (`u4-cublas-i8.cuh` reverted): pure GEMM burst hit `4,028–4,306 t/s` (`232.4 TOPS`), but stock GGUF `Q4_U`/`Q4_US` unpack + `i32->f32` epilogue DRAM round-trips (`+185 ms/1K tok`) made E2E slower (`1,510 t/s` NOH, `1,056 t/s` H128) than native fused `W4A8`.

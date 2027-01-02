@@ -98,6 +98,14 @@ pub struct ModelConfig {
     pub prefill_bits: u32,
     #[serde(default = "default_prefill_min_n")]
     pub prefill_min_n: u32,
+    #[serde(default)]
+    pub sparse_prefill: u32,
+    #[serde(default)]
+    pub prefill_variants: bool,
+    #[serde(default = "default_sparse_prefill_variant")]
+    pub sparse_prefill_variant: u32,
+    #[serde(skip)]
+    pub variant_of: Option<String>,
     #[serde(default = "default_spec_tree_n")]
     pub spec_tree_n: u32,
     #[serde(default = "default_spec_tree_grow")]
@@ -162,6 +170,9 @@ fn default_prefill_bits() -> u32 {
 fn default_prefill_min_n() -> u32 {
     64
 }
+fn default_sparse_prefill_variant() -> u32 {
+    64
+}
 fn default_spec_tree_n() -> u32 {
     32
 }
@@ -194,9 +205,50 @@ impl AmpereConfig {
         }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let mut cfg: Self = serde_json::from_str(&raw)
             .with_context(|| format!("Failed to parse config JSON: {}", path.display()))?;
+        cfg.expand_prefill_variants();
         Ok(cfg)
+    }
+
+    pub fn expand_prefill_variants(&mut self) {
+        let mut existing_ids: std::collections::HashSet<String> =
+            self.models.iter().map(|m| m.id.clone()).collect();
+        let orig = std::mem::take(&mut self.models);
+        let mut expanded = Vec::with_capacity(orig.len() * 2);
+        for base in orig {
+            let expand = base.prefill_variants;
+            let base_id = base.id.clone();
+            let alt_bits = if base.prefill_bits == 4 { 8 } else { 4 };
+            let alt_tag = format!("w4a{alt_bits}");
+            let sp = if base.sparse_prefill_variant > 0 {
+                base.sparse_prefill_variant
+            } else {
+                64
+            };
+            let sp_tag = format!("sp{sp}");
+            let base_clone = base.clone();
+            expanded.push(base);
+            if expand {
+                let specs = [
+                    (format!("{base_id}-{alt_tag}"), alt_bits, 0u32),
+                    (format!("{base_id}-{sp_tag}"), base_clone.prefill_bits, sp),
+                    (format!("{base_id}-{alt_tag}-{sp_tag}"), alt_bits, sp),
+                ];
+                for (vid, bits, sparse_pf) in specs {
+                    if existing_ids.insert(vid.clone()) {
+                        let mut v = base_clone.clone();
+                        v.id = vid;
+                        v.prefill_bits = bits;
+                        v.sparse_prefill = sparse_pf;
+                        v.prefill_variants = false;
+                        v.variant_of = Some(base_id.clone());
+                        expanded.push(v);
+                    }
+                }
+            }
+        }
+        self.models = expanded;
     }
 
     pub fn effective_backend_port(&self, frontend_port: u16) -> u16 {
@@ -299,6 +351,31 @@ impl ModelConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or("I have enough information; answer now.")
     }
+
+    pub fn same_physical_model(&self, other: &ModelConfig, root: &Path) -> bool {
+        self.resolve_model_path(root) == other.resolve_model_path(root)
+            && self.resolve_opt_path(root, &self.draft_file)
+                == other.resolve_opt_path(root, &other.draft_file)
+            && self.resolve_opt_path(root, &self.mmproj_file)
+                == other.resolve_opt_path(root, &other.mmproj_file)
+            && self.resolve_opt_path(root, &self.lora_file)
+                == other.resolve_opt_path(root, &other.lora_file)
+            && self.context == other.context
+            && self.kv == other.kv
+            && self.batch == other.batch
+            && self.ubatch == other.ubatch
+            && self.image_max_tokens == other.image_max_tokens
+            && self.video == other.video
+            && self.lazy_mmproj == other.lazy_mmproj
+            && self.spec_tree_n == other.spec_tree_n
+            && self.spec_tree_grow == other.spec_tree_grow
+            && self.u4_prefetch == other.u4_prefetch
+            && self.eom_guard == other.eom_guard
+            && self.thinking_loop_tokens == other.thinking_loop_tokens
+            && self.thinking_max_codeblocks == other.thinking_max_codeblocks
+            && self.n_gpu_layers == other.n_gpu_layers
+            && self.extra_args == other.extra_args
+    }
 }
 
 #[cfg(test)]
@@ -314,5 +391,49 @@ mod tests {
         .unwrap();
         assert_eq!(m.thinking_loop_tokens, 256);
         assert_eq!(m.thinking_max_codeblocks, 8);
+        assert_eq!(m.sparse_prefill, 0);
+        assert!(!m.prefill_variants);
+        assert_eq!(m.sparse_prefill_variant, 64);
+    }
+
+    #[test]
+    fn expand_prefill_variants_and_same_physical_model() {
+        let mut cfg: AmpereConfig = serde_json::from_value(serde_json::json!({
+            "models": [
+                {
+                    "id": "muse-glimmer-1.5-int4",
+                    "model_file": "models/int4.gguf",
+                    "prefill_bits": 8,
+                    "prefill_variants": true
+                },
+                {
+                    "id": "other-q8",
+                    "model_file": "models/other.gguf",
+                    "prefill_bits": 8
+                }
+            ]
+        }))
+        .unwrap();
+        cfg.expand_prefill_variants();
+        let ids: Vec<(&str, u32, u32, Option<&str>)> = cfg
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.prefill_bits, m.sparse_prefill, m.variant_of.as_deref()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("muse-glimmer-1.5-int4", 8, 0, None),
+                ("muse-glimmer-1.5-int4-w4a4", 4, 0, Some("muse-glimmer-1.5-int4")),
+                ("muse-glimmer-1.5-int4-sp64", 8, 64, Some("muse-glimmer-1.5-int4")),
+                ("muse-glimmer-1.5-int4-w4a4-sp64", 4, 64, Some("muse-glimmer-1.5-int4")),
+                ("other-q8", 8, 0, None),
+            ]
+        );
+        let root = Path::new(".");
+        for i in 1..4 {
+            assert!(cfg.models[0].same_physical_model(&cfg.models[i], root));
+        }
+        assert!(!cfg.models[0].same_physical_model(&cfg.models[4], root));
     }
 }

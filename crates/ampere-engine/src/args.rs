@@ -26,6 +26,7 @@ pub fn build_llama_args(
         ("AMPERE_PREFILL_MIN_N".to_string(), m.prefill_min_n.to_string()),
         ("AMPERE_IQ3_PREFILL_BITS".to_string(), m.prefill_bits.to_string()),
         ("AMPERE_IQ3_PREFILL_MIN_N".to_string(), m.prefill_min_n.to_string()),
+        ("AMPERE_SPARSE_PREFILL".to_string(), m.sparse_prefill.to_string()),
         (
             "AMPERE_LAZY_MMPROJ".to_string(),
             if m.lazy_mmproj { "1" } else { "0" }.to_string(),

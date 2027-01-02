@@ -424,7 +424,7 @@ async fn main() -> Result<()> {
             let root = config_root(&config);
             let cfg = AmpereConfig::load(&config)?;
             println!(
-                "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} {:<5} {:<5} {:<5} {:<7}",
+                "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} {:<10} {:<5} {:<5} {:<7}",
                 "ID", "FAMILY", "ARCH", "SIZE", "CTX", "KV", "PREF", "LAZY", "EOM", "GUARD"
             );
             for m in &cfg.models {
@@ -444,15 +444,20 @@ async fn main() -> Result<()> {
                 } else {
                     ("missing".into(), "missing".into(), "-".into())
                 };
+                let pref = if m.sparse_prefill > 0 {
+                    format!("W4A{}+sp{}", m.prefill_bits, m.sparse_prefill)
+                } else {
+                    format!("W4A{}", m.prefill_bits)
+                };
                 println!(
-                    "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} W4A{:<2} {:<5} {:<5} {}/{}",
+                    "{:<38} {:<13} {:<12} {:>9} {:>8} {:<6} {:<10} {:<5} {:<5} {}/{}",
                     m.id,
                     family,
                     arch,
                     size,
                     m.context,
                     m.kv,
-                    m.prefill_bits,
+                    pref,
                     if m.lazy_mmproj { "yes" } else { "no" },
                     if m.eom_guard { "yes" } else { "no" },
                     m.thinking_loop_tokens,

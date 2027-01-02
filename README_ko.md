@@ -42,7 +42,7 @@ Ampere Turbo v2가 `main` 브랜치의 기본 엔진으로 정식 승격되었�
 - **Lazy `mmproj` 비전 로딩:** 첫 멀티모달 요청(또는 `POST /api/mmproj/load`) 전까지 `mmproj` 로드를 지연해 텍스트 전용 시 **약 3.9 GiB VRAM**을 절약하고, `POST /api/mmproj/unload`로 **약 3.5 GiB**를 즉시 회수합니다.
 - **Glimmer `EOM Guard`:** `to=self` / `to=commentary` 구간에서 조기 `<|eot|>` 종료를 감지해 최대 6회까지 `<|eom|>`으로 보정합니다.
 - **씽킹 루프 & 코드블록 차단기:** 씽킹 블록(`REASONING_BUDGET_COUNTING`) 내부에서만 동작하며, 단일 토큰 또는 2–64토큰 주기 패턴이 `thinking_loop_tokens`(기본 `256`) 동안 연속 반복되거나 펜스 코드블록이 `thinking_max_codeblocks`(기본 `8`)개 완료되면 UTF-8 경계를 지켜 씽킹을 닫고 답변으로 전환합니다(본문 답변은 건드리지 않음).
-- **통합 빌드 및 CLI:** `build-v2.bat`(C++/CUDA 빌드 + 엄격 스필 감사 + Rust 릴리스), `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, `ampere-turbo bench`.
+- **통합 빌드 및 CLI:** `build-v2.bat`(C++/CUDA 빌드 + 엄격 스필 감사 + Rust 릴리스), `run-v2.bat`, `run-v2-lazy.bat`, `ampere-turbo doctor`, `ampere-turbo models`, `ampere-turbo bench`.
 
 ---
 
@@ -201,8 +201,9 @@ GGUF 모델, DFlash-2 드래프터, 선택 사항인 비전 프로젝터(`mmproj
 예시 설정 파일을 복사한 뒤 모델 경로를 환경에 맞게 수정하고 실행합니다.
 ```cmd
 copy ampere_config.example.json ampere_config.json
-run-v2-lazy.bat
+run-v2.bat
 ```
+*(대시보드에서 모델을 필요할 때만 로드하려면 `run-v2-lazy.bat`을 사용하세요.)*
 CLI 진단·모델 확인·벤치마크·서버 실행 명령어는 다음과 같습니다.
 ```powershell
 .\target\release\ampere-turbo.exe doctor --config ampere_config.json
@@ -224,11 +225,11 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 
 | 실행 스크립트 / 명령어 | 동작 모드 |
 | --- | --- |
+| `run-v2.bat` | `ampere-turbo.exe serve --backend auto` 실행 (인프로세스 FFI, 기본 모델 자동 로드) |
 | `run-v2-lazy.bat` | `ampere-turbo.exe serve --lazy --backend auto` 실행 (인프로세스 FFI, 필요 시 모델 로드) |
 | `target\release\ampere-turbo.exe serve --config ampere_config.json --backend auto\|inproc\|proc` | 백엔드 모드 직접 지정 (`auto`는 인프로세스 우선, 실패 시 `llama-server.exe` 폴백) |
 | `target\release\ampere-turbo.exe doctor --config ampere_config.json` | NVML/GPU, `ampere-bridge.dll`, `kernels/sm86/`, FFmpeg, GGUF 메타데이터 점검 |
 | `target\release\ampere-turbo.exe bench --config ampere_config.json --model <id>` | 내장 프리필/디코드 벤치마크 실행 |
-| `run-dashboard.bat` / `run-dashboard-lazy.bat` / `run.bat` | 레거시 Python(`serve/server.py`) 및 `llama-server.exe` 직접 실행 폴백 |
 
 **주요 기능:**
 - **실시간 콘솔:** 실시간 Decode/Prefill `tok/s` 스파크라인, VRAM 가중치 상주 맵, Slots / Stats / Hardware / Logs 탭, 내장 Chat 드로어, 누적 토큰 집계.
@@ -259,18 +260,18 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `AMPERE_IQ3_PREFILL_MIN_N` | `64` | `IQ3_XXS` 타일링 `s4` 프리필 활성화 최소 토큰 수 `ncol` |
 | `AMPERE_BLOCK_KV` | `1` | `NoPE + SWA` 동적 Block-KV 캐시 재조립 (`4,096` 토큰 블록, 호스트 RAM LRU `8 GiB`) |
 | `AMPERE_SPARSE_DECODE` | `160` | 디코드 시 `O(1)` 근사 스파스 글로벌 어텐션 블록 예산 (`0` = Dense) |
-| `AMPERE_SPARSE_PREFILL` | `0` | 프리필 시 `O(1)` 근사 스파스 글로벌 어텐션 블록 예산 (선택 활성, 예: `64`) |
+| `AMPERE_SPARSE_PREFILL` | `0` *(설정 `sparse_prefill`)* | 프리필 시 `O(1)` 근사 스파스 글로벌 어텐션 블록 예산 (선택 활성, 예: `64`). `ampere-sparse-attn.cu`에서 라이브로 읽어 인프로세스 0 ms 핫스위치 지원 |
+| `prefill_variants` *(설정 JSON)* | `false` | 동일 가중치 모델을 4개 변형(`<id>`, `<id>-w4a4`/`-w4a8`, `<id>-sp64`, `<id>-w4a4-sp64`/`-w4a8-sp64`)으로 자동 확장해 인프로세스 0 ms 핫스위치 제공. 기본 ID로 요청하는 클라이언트(Pi Agent 등)는 현재 활성 변형을 유지 |
 | `AMPERE_SPARSE_MIN_KV` | `24576` | 스파스 어텐션 활성화 최소 KV 길이 (미만 구간은 100% Dense) |
 | `GLIMMER_ATTN_W8` | `1` | 장문 및 프리필용 `W=8` FlashAttention 스케줄링 (`n_rows >= 256`; `0` 설정 시 `W=4`) |
 | `AMPERE_PREFILL_SO_FUSE` | `1` | `smallops` 내 프리필 `RMSNorm -> u4_act` 및 `attn_combine -> u4_act` 퓨전 (`0` = 비활성) |
 | `AMPERE_ATTN_WAVE_CHUNKS` | `1` | Dense 프리필 FlashAttention wave-quantization chunking (`1–4` 청크, 최대 `96 MiB` 스크래치) |
-| `MODELS` / `MMPROJ_DIR` | `./models` / `./mmproj` | `run.bat`에서 사용할 모델 및 비전 프로젝터 폴더 경로 지정 |
 | `VIDEO_FPS` | `2.0` | 비디오 프레임 샘플링 주기(`--video-fps`); `video_url`, `input_video`, Anthropic `video`, 로컬 경로(루프백 전용) 지원 |
 | `LLAMA_ARG_VIDEO_FFMPEG_DIR` / `VIDEO_FFMPEG_DIR` | *(자동 감지)* | `ffmpeg` 및 `ffprobe`가 모두 들어 있는 폴더 경로 (미지정 시 `PATH` 자동 탐색) |
 
 ### 비디오 입력
 
-`mmproj_file`이 설정되어 있고 `ffmpeg`/`ffprobe`가 감지되면 Muse Glimmer 1.5 네이티브 비디오 입력(`MTMD_VIDEO=ON`, temporal patch `2`)이 자동으로 활성화됩니다. 프록시(`serve/server.py`)는 OpenAI `video_url`, `input_video`, Anthropic `video` (`base64` / `url`), 루프백 클라이언트의 로컬 비디오 경로를 자동 정규화하며 `/api-monitor`에는 base64 원본 대신 용량 요약만 표시합니다:
+`mmproj_file`이 설정되어 있고 `ffmpeg`/`ffprobe`가 감지되면 Muse Glimmer 1.5 네이티브 비디오 입력(`MTMD_VIDEO=ON`, temporal patch `2`)이 자동으로 활성화됩니다. 서버(`ampere-turbo.exe`)는 OpenAI `video_url`, `input_video`, Anthropic `video` (`base64` / `url`), 루프백 클라이언트의 로컬 비디오 경로를 자동 정규화하며 `/api-monitor`에는 base64 원본 대신 용량 요약만 표시합니다:
 
 ```json
 {
@@ -359,6 +360,7 @@ ampere-turbo/
 ├── assets/
 │   ├── bench-overview.png       # v2 vs Basalt-Ampere 종합 벤치마크 차트 (245 W)
 │   ├── bench-rankings.png       # 워크로드·프리필 순위별 차트 (245 W)
+│   ├── bench-lora-sparse.png    # LoRA ON vs OFF 및 AMPERE_SPARSE_PREFILL=64 차트 (245 W)
 │   └── bench-iq3-longctx.png    # IQ3_XXS 568 TOPS 프리필·스파스 어텐션·Block-KV 차트
 ├── patches/
 │   ├── glimmer-turbo.patch      # Q4_U INT4 Tensor Core 디코드 + DFlash-2 + smallops
@@ -378,10 +380,8 @@ ampere-turbo/
 ├── versions.env                 # 고정된 llama.cpp 커밋 및 모델 정보
 ├── build-v2.bat                 # 전체 v2 빌드 (C++/CUDA + 엄격 스필 감사 + Rust 릴리스)
 ├── build-ninja.bat              # Windows CUDA sm_86 Ninja 빌드 스크립트 (llama-server + bridge)
-├── run-v2-lazy.bat              # 기본 v2 Lazy 로드 실행 (ampere-turbo.exe --backend auto)
-├── run.bat                      # 레거시 llama-server 직접 실행 스크립트
-├── run-dashboard.bat            # 레거시 Python 대시보드 + 자동 로드 실행
-├── run-dashboard-lazy.bat       # 레거시 Python 대시보드 Lazy 로드 실행
+├── run-v2.bat                   # 기본 v2 실행 (ampere-turbo.exe --backend auto)
+├── run-v2-lazy.bat              # v2 Lazy 로드 실행 (ampere-turbo.exe --lazy --backend auto)
 ├── AGENTS.md                    # 엔지니어링 인수인계 및 아키텍처 문서
 ├── SUMMARY.md                   # 누적 마일스톤 및 검증 기록
 ├── LICENSE                      # MIT 라이선스
