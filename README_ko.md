@@ -228,6 +228,7 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `run-v2.bat` | `ampere-turbo.exe serve --backend auto` 실행 (인프로세스 FFI, 기본 모델 자동 로드) |
 | `run-v2-lazy.bat` | `ampere-turbo.exe serve --lazy --backend auto` 실행 (인프로세스 FFI, 필요 시 모델 로드) |
 | `target\release\ampere-turbo.exe serve --config ampere_config.json --backend auto\|inproc\|proc` | 백엔드 모드 직접 지정 (`auto`는 인프로세스 우선, 실패 시 `llama-server.exe` 폴백) |
+| `--host 127.0.0.1,::1,tailscale` *(또는 `ampere_config.json`의 `"host"`)* | 다중 호스트 바인딩: `0.0.0.0`/LAN을 열지 않고 IPv4/IPv6 루프백(`localhost`, `127.0.0.1`, `[::1]`)과 동적 `tailscale ip -4`에 동시 바인딩. Tailscale 미실행 시 경고 후 루프백으로 정상 기동 |
 | `target\release\ampere-turbo.exe doctor --config ampere_config.json` | NVML/GPU, `ampere-bridge.dll`, `kernels/sm86/`, FFmpeg, GGUF 메타데이터 점검 |
 | `target\release\ampere-turbo.exe bench --config ampere_config.json --model <id>` | 내장 프리필/디코드 벤치마크 실행 |
 

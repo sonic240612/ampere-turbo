@@ -62,8 +62,10 @@
   - `crates/ampere-core/src/config.rs`: Added `sparse_prefill`, `prefill_variants`, `sparse_prefill_variant` (`64`), `variant_of`, `AmpereConfig::expand_prefill_variants()`, and `ModelConfig::same_physical_model()`.
   - `crates/ampere-engine/src/{args,inproc}.rs`: Propagates `AMPERE_SPARSE_PREFILL` and performs 0-ms in-process hot-switch (no weight reload) when switching variants of the same physical model.
   - `crates/ampere-server/src/routes.rs`: Exposes `prefill_bits` / `sparse_prefill` on `/v1/status`; explicit variant API calls auto hot-switch while base ID requests (e.g. Pi Agent) preserve the active variant.
+- **Multi-Host Loopback + Tailscale Binding (Complete):**
+  - `crates/ampere-cli/src/main.rs`: Supports comma-separated `--host` / `cfg.host` (`localhost`, IPv4/IPv6 literals, dynamic `tailscale` via `tailscale ip -4` with loopback fallback if offline); spawns one `axum::serve` listener per bound address sharing `AppState` and a `watch` shutdown channel (never binds `0.0.0.0`). `doctor` validates all resolved ports.
 - `build-v2.bat`: exit 0 (`381/381` `sm_86` kernels at `0 B` STACK/LOCAL spill; all 14 `ampere_prefill*`, 2 `u4_verify16_kernel<2,4,true,false,false/true>`, and 32 `u4_mul_mat<P=2>` instantiations verified `STACK:0 LOCAL:0` via `cuobjdump`, `TOTAL=48 SPILLS=0`).
-- `cargo test --workspace`: 12/12 PASS (including `expand_prefill_variants_and_same_physical_model`, real `ampere-bridge.dll` ABI v2 load test, real GGUF header parse, `accepts_large_4mib_request_body_without_413`, and `model_config_defaults_thinking_guards`).
+- `cargo test --workspace`: 13/13 PASS (including `resolve_multi_host_and_dedup`, `expand_prefill_variants_and_same_physical_model`, real `ampere-bridge.dll` ABI v2 load test, real GGUF header parse, `accepts_large_4mib_request_body_without_413`, and `model_config_defaults_thinking_guards`).
 - `test-reasoning-budget.cpp`: 17/17 PASS.
 - Lossless speedup pass (RTX 3090, 245 W, `W4A8`, `SPEC_TREE_N=32`, LoRA ON):
   - Evaluated and rejected `cuBLAS`/`cuBLASLt` INT8 prefill (`u4-cublas-i8.cuh` reverted): pure GEMM burst hit `4,028–4,306 t/s` (`232.4 TOPS`), but stock GGUF `Q4_U`/`Q4_US` unpack + `i32->f32` epilogue DRAM round-trips (`+185 ms/1K tok`) made E2E slower (`1,510 t/s` NOH, `1,056 t/s` H128) than native fused `W4A8`.

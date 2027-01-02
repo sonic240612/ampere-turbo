@@ -673,3 +673,28 @@ Allow selecting `W4A8` (default), `W4A4` (`-w4a4`), `W4A8 + SP64` (`-sp64`), and
   - `POST /v1/load` -> `muse-glimmer-1.5-int4-w4a4-sp64`: **10.9 ms** hot-switch, 4K prefill returned `'OK'` at **`2,335.3 t/s`**.
   - Explicit API call with `"model": "muse-glimmer-1.5-int4-w4a4"`: auto hot-switched to `bits=4, sp=0`, log printed `prefill_topk=0`, returned `'YES'`.
 - Changes remain local (not committed or pushed).
+
+---
+
+## Multi-Host Binding (`127.0.0.1,::1,tailscale`) in Single Process
+
+### Goal
+Serve `localhost`, `127.0.0.1`, `[::1]`, and the host's Tailscale IPv4 simultaneously from a single `ampere-turbo.exe` launch (`run-v2.bat` / `run-v2-lazy.bat`) without binding `0.0.0.0` or exposing LAN interfaces.
+
+### Changes
+- **`crates/ampere-cli/src/main.rs`**: Added `detect_tailscale_ipv4()`, `resolve_bind_addrs()` (supports comma-separated IPv4/IPv6 literals, `localhost`, and dynamic `tailscale` keyword with deduplication and loopback fallback warning when Tailscale is offline), multi-listener `axum::serve` loop with shared `tokio::sync::watch` graceful shutdown, updated `doctor` port checks, and unit test `resolve_multi_host_and_dedup`.
+- **`ampere_config.json`** (local gitignored, UTF-8 no BOM): Set `"host": "127.0.0.1,::1,tailscale"`.
+- Removed redundant local gitignored Tailscale launchers: `run-v2-tailscale.bat` and `run-v2-lazy-tailscale.bat` (only `build-ninja.bat`, `build-v2.bat`, `run-v2.bat`, and `run-v2-lazy.bat` remain).
+- Restored automatic browser dashboard launch on `run-v2.bat` and `run-v2-lazy.bat` (polls `http://127.0.0.1:%PORT%/health`, skips on `--help`/`-h`/`--version`/`-V`, exits early if `ampere-turbo` terminates).
+- **`README.md`**, **`README_ko.md`**, **`AGENTS.md`**: Documented multi-host binding without any hardcoded Tailscale IP.
+
+### Verification
+- `cargo test --workspace`: **13/13 PASS**.
+- `cargo build --release -p ampere-cli`: exit `0` (0 warnings).
+- `ampere-turbo.exe doctor --config ampere_config.json`: all 3 resolved ports (`127.0.0.1:8080`, `[::1]:8080`, Tailscale IPv4 `:8080`) reported free; `no problems found`.
+- Live test (`--port 18088 --backend-port 18089 --lazy`):
+  - `GET http://127.0.0.1:18088/health`: `200 OK` (`0.5 ms`)
+  - `GET http://localhost:18088/health`: `200 OK` (`13.9 ms`)
+  - `GET http://<tailscale-ip>:18088/health`: `200 OK` (`15.4 ms`)
+  - `netstat -ano` confirmed ONLY `127.0.0.1:18088`, `[::1]:18088`, and `<tailscale-ip>:18088` listening (`0` wildcard `0.0.0.0` / `[::]` bindings).
+- Changes remain local (not committed or pushed).

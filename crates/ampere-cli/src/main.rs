@@ -15,11 +15,91 @@ use bytes::Bytes;
 use chrono::Local;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Notify;
+
+fn detect_tailscale_ipv4() -> Result<Ipv4Addr> {
+    let out = std::process::Command::new("tailscale")
+        .args(["ip", "-4"])
+        .output()
+        .map_err(|e| anyhow::anyhow!("Failed to run 'tailscale ip -4': {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "'tailscale ip -4' failed (exit {}): {}",
+            out.status,
+            stderr.trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let s = line.trim();
+        if let Ok(ip) = s.parse::<Ipv4Addr>() {
+            return Ok(ip);
+        }
+    }
+    bail!("'tailscale ip -4' returned no valid IPv4 address")
+}
+
+fn push_unique_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) {
+    if !addrs.contains(&addr) {
+        addrs.push(addr);
+    }
+}
+
+fn resolve_bind_addrs(
+    host_spec: &str,
+    port: u16,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<SocketAddr>> {
+    let tokens: Vec<&str> = host_spec
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        bail!("Empty host specification");
+    }
+
+    let only_tailscale = tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("tailscale");
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+
+    for tok in tokens {
+        if tok.eq_ignore_ascii_case("localhost") {
+            push_unique_addr(&mut addrs, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+            push_unique_addr(&mut addrs, SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port));
+        } else if tok.eq_ignore_ascii_case("tailscale") {
+            match detect_tailscale_ipv4() {
+                Ok(ip) => push_unique_addr(&mut addrs, SocketAddr::new(IpAddr::V4(ip), port)),
+                Err(e) => {
+                    if only_tailscale {
+                        return Err(e);
+                    }
+                    warnings.push(format!(
+                        "Skipping 'tailscale' bind address ({e}); serving remaining interfaces"
+                    ));
+                }
+            }
+        } else {
+            let cleaned = tok
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(tok);
+            let ip: IpAddr = cleaned
+                .parse()
+                .map_err(|e| anyhow::anyhow!("Invalid bind host '{tok}': {e}"))?;
+            push_unique_addr(&mut addrs, SocketAddr::new(ip, port));
+        }
+    }
+
+    if addrs.is_empty() {
+        bail!("No bind addresses resolved from host specification '{host_spec}'");
+    }
+    Ok(addrs)
+}
 
 #[derive(Parser)]
 #[command(name = "ampere-turbo", version, about = "Ampere Turbo v2 Rust server and CLI")]
@@ -237,8 +317,30 @@ async fn main() -> Result<()> {
                 state_notify,
             );
 
-            let addr: SocketAddr = format!("{bind_host}:{bind_port}").parse()?;
-            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let mut bind_warnings = Vec::new();
+            let addrs = resolve_bind_addrs(&bind_host, bind_port, &mut bind_warnings)?;
+            let mut listeners: Vec<(SocketAddr, tokio::net::TcpListener)> = Vec::new();
+            let has_v4_loopback = addrs
+                .iter()
+                .any(|a| matches!(a.ip(), IpAddr::V4(ip) if ip.is_loopback()));
+            for addr in addrs {
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(l) => listeners.push((addr, l)),
+                    Err(e)
+                        if addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+                            && has_v4_loopback
+                            && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
+                    {
+                        bind_warnings.push(format!(
+                            "Skipping unavailable IPv6 loopback {addr} ({e})"
+                        ));
+                    }
+                    Err(e) => bail!("Failed to bind {addr}: {e}"),
+                }
+            }
+            if listeners.is_empty() {
+                bail!("No listeners bound for host '{bind_host}' and port {bind_port}");
+            }
             let app = build_router(Arc::clone(&state));
 
             logs.write_raw(&format!(
@@ -247,10 +349,15 @@ async fn main() -> Result<()> {
                 std::process::id(),
                 be.backend_mode()
             ));
+            for w in &bind_warnings {
+                logs.add("srv", w, Some("warn"));
+            }
+            let urls: Vec<String> = listeners.iter().map(|(a, _)| format!("http://{a}")).collect();
             logs.add(
                 "srv",
                 &format!(
-                    "Ampere Turbo v2 listening on http://{addr} (backend={})",
+                    "Ampere Turbo v2 listening on {} (backend={})",
+                    urls.join(", "),
                     be.backend_mode()
                 ),
                 None,
@@ -271,20 +378,43 @@ async fn main() -> Result<()> {
                 });
             }
 
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state_sig = Arc::clone(&state);
             let logs_sig = Arc::clone(&logs);
-            let shutdown = async move {
+            let sig_task = tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
                 logs_sig.add("srv", "Received Ctrl+C, shutting down...", None);
                 state_sig.shutdown().await;
-            };
+                let _ = shutdown_tx.send(true);
+            });
 
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown)
-            .await?;
+            let mut serve_tasks = Vec::with_capacity(listeners.len());
+            for (addr, listener) in listeners {
+                let app_clone = app.clone();
+                let mut rx = shutdown_rx.clone();
+                let logs_task = Arc::clone(&logs);
+                serve_tasks.push(tokio::spawn(async move {
+                    let res = axum::serve(
+                        listener,
+                        app_clone.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        while !*rx.borrow() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                    if let Err(e) = res {
+                        logs_task.add("srv", &format!("Listener error on {addr}: {e}"), Some("err"));
+                    }
+                }));
+            }
+            for task in serve_tasks {
+                let _ = task.await;
+            }
+            sig_task.abort();
 
             state.shutdown().await;
             logs.write_raw(&format!(
@@ -406,10 +536,23 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let addr_s = format!("{}:{}", cfg.host, cfg.port);
-            match TcpListener::bind(&addr_s) {
-                Ok(_) => println!("port: {addr_s} is free"),
-                Err(e) => println!("warn: port {addr_s} busy or unavailable ({e})"),
+            let mut bind_warns = Vec::new();
+            match resolve_bind_addrs(&cfg.host, cfg.port, &mut bind_warns) {
+                Ok(addrs) => {
+                    for w in bind_warns {
+                        println!("warn: {w}");
+                    }
+                    for addr in addrs {
+                        match TcpListener::bind(addr) {
+                            Ok(_) => println!("port: {addr} is free"),
+                            Err(e) => println!("warn: port {addr} busy or unavailable ({e})"),
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("ERROR: invalid host '{}': {e}", cfg.host);
+                    errors += 1;
+                }
             }
 
             if errors == 0 {
@@ -607,5 +750,36 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_multi_host_and_dedup() {
+        let mut w = Vec::new();
+        let addrs = resolve_bind_addrs("[::1], 127.0.0.1, 127.0.0.1", 8080, &mut w).unwrap();
+        assert_eq!(
+            addrs,
+            vec![
+                "[::1]:8080".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        assert!(w.is_empty());
+
+        let lh = resolve_bind_addrs("localhost", 8080, &mut w).unwrap();
+        assert_eq!(
+            lh,
+            vec![
+                "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
+                "[::1]:8080".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        assert!(resolve_bind_addrs("127.0.0.1,not-an-ip", 8080, &mut w).is_err());
+        assert!(resolve_bind_addrs("  ,  ", 8080, &mut w).is_err());
     }
 }

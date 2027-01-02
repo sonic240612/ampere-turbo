@@ -228,6 +228,7 @@ $body = '{"model":"muse-glimmer-1.5-ampere-turbo-ud","messages":[{"role":"user",
 | `run-v2.bat` | Launches `ampere-turbo.exe serve --backend auto` (in-process FFI, auto-loads default model) |
 | `run-v2-lazy.bat` | Launches `ampere-turbo.exe serve --lazy --backend auto` (in-process FFI, on-demand model loading) |
 | `target\release\ampere-turbo.exe serve --config ampere_config.json --backend auto\|inproc\|proc` | Explicit backend selection (`auto` prefers in-process FFI and falls back to `llama-server.exe`) |
+| `--host 127.0.0.1,::1,tailscale` *(or `"host"` in `ampere_config.json`)* | Multi-host binding: listens simultaneously on IPv4/IPv6 loopback (`localhost`, `127.0.0.1`, `[::1]`) and dynamic `tailscale ip -4` without opening `0.0.0.0` / LAN. If Tailscale is offline, logs a warning and continues on loopback |
 | `target\release\ampere-turbo.exe doctor --config ampere_config.json` | Verifies NVML/GPU, `ampere-bridge.dll`, `kernels/sm86/`, FFmpeg, and GGUF metadata |
 | `target\release\ampere-turbo.exe bench --config ampere_config.json --model <id>` | Built-in prefill/decode benchmark runner |
 
